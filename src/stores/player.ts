@@ -2,11 +2,16 @@ import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { translate, type AppLanguage } from '../i18n'
+
+export type { AppLanguage }
 
 export type RepeatMode = 'off' | 'all' | 'one'
 export type ThemeMode = 'dark' | 'light'
 export type RightPanelTab = 'queue' | 'lyrics' | 'related'
 export type SearchFilter = 'all' | 'songs' | 'videos' | 'albums' | 'artists' | 'playlists'
+export type StatsPeriod = 'today' | 'week' | 'month' | 'all'
+export type ToastType = 'success' | 'info' | 'warning'
 
 export interface TrackItem {
   video_id: string
@@ -24,6 +29,13 @@ export interface PlaylistItem {
   subtitle: string
   track_count_text: string
   thumbnail_url: string
+}
+
+export interface LocalPlaylist {
+  id: string
+  title: string
+  tracks: TrackItem[]
+  created_at_unix: number
 }
 
 export interface HomeSection {
@@ -52,6 +64,55 @@ export interface LyricsData {
   lines: string[]
   timedLines: TimedLyricLine[]
   sourceLabel: string
+}
+
+export interface TopTrackStat {
+  track: TrackItem
+  play_count: number
+  total_listened_secs: number
+  last_played_at: number
+}
+
+export interface TopArtistStat {
+  artist: string
+  play_count: number
+  total_listened_secs: number
+  sample_thumbnail_url: string
+}
+
+export interface RecentTrackItem {
+  track: TrackItem
+  played_at_unix: number
+  listened_secs: number
+}
+
+export interface ListeningStats {
+  period: string
+  total_plays: number
+  total_listened_secs: number
+  unique_tracks: number
+  unique_artists: number
+  top_tracks: TopTrackStat[]
+  top_artists: TopArtistStat[]
+  recent_tracks: RecentTrackItem[]
+}
+
+export interface ToastItem {
+  id: number
+  message: string
+  type: ToastType
+}
+
+export interface ContextMenuState {
+  open: boolean
+  track: TrackItem | null
+  x: number
+  y: number
+}
+
+export interface PlaylistModalState {
+  open: boolean
+  pendingTrack: TrackItem | null
 }
 
 interface RawTimedLyricLine {
@@ -92,6 +153,10 @@ export interface RustPlayerState {
   autoplay_radio: boolean
   low_ram_no_images: boolean
   error_message: string | null
+  queue_source_label: string
+  sleep_timer_remaining_secs: number | null
+  theme: string
+  language: string
 }
 
 export const PASTEL_GRADIENTS = [
@@ -164,163 +229,34 @@ export function getLyricLineSeekSecs(
   return (lineIdx / timed.length) * dur
 }
 
-const FALLBACK_HOME_SECTIONS: HomeSection[] = [
-  {
-    title: 'Ouvir de novo',
-    items: [
-      {
-        video_id: 'MV_3Dpw-BRY',
-        title: 'Nightcall',
-        artist: 'Kavinsky',
-        album: 'OutRun',
-        duration_text: '4:18',
-        duration_secs: 258,
-        thumbnail_url: 'https://i.ytimg.com/vi/MV_3Dpw-BRY/hqdefault.jpg',
-      },
-      {
-        video_id: 'fJ9rUzIMcZQ',
-        title: 'Bohemian Rhapsody',
-        artist: 'Queen',
-        album: 'A Night at the Opera',
-        duration_text: '5:55',
-        duration_secs: 355,
-        thumbnail_url: 'https://i.ytimg.com/vi/fJ9rUzIMcZQ/hqdefault.jpg',
-      },
-      {
-        video_id: '4NRXx6U8ABQ',
-        title: 'Blinding Lights',
-        artist: 'The Weeknd',
-        album: 'After Hours',
-        duration_text: '3:20',
-        duration_secs: 200,
-        thumbnail_url: 'https://i.ytimg.com/vi/4NRXx6U8ABQ/hqdefault.jpg',
-      },
-      {
-        video_id: 'FGBhQbmPwH8',
-        title: 'One More Time',
-        artist: 'Daft Punk',
-        album: 'Discovery',
-        duration_text: '5:20',
-        duration_secs: 320,
-        thumbnail_url: 'https://i.ytimg.com/vi/FGBhQbmPwH8/hqdefault.jpg',
-      },
-      {
-        video_id: 'rUxyKA_-grg',
-        title: 'Resonance',
-        artist: 'HOME',
-        album: 'Odyssey',
-        duration_text: '3:32',
-        duration_secs: 212,
-        thumbnail_url: 'https://i.ytimg.com/vi/rUxyKA_-grg/hqdefault.jpg',
-      },
-    ],
-  },
-  {
-    title: 'Novos lançamentos e destaques',
-    items: [
-      {
-        video_id: '-5KAN9_CzSA',
-        title: 'coffee',
-        artist: 'beabadoobee',
-        album: 'Lofi Sessions',
-        duration_text: '2:06',
-        duration_secs: 126,
-        thumbnail_url: 'https://i.ytimg.com/vi/-5KAN9_CzSA/hqdefault.jpg',
-      },
-      {
-        video_id: 'hHW1oY26kxQ',
-        title: 'Snowman',
-        artist: 'WYS',
-        album: '1 Am. Study Session',
-        duration_text: '3:15',
-        duration_secs: 195,
-        thumbnail_url: 'https://i.ytimg.com/vi/hHW1oY26kxQ/hqdefault.jpg',
-      },
-      {
-        video_id: 'dQw4w9WgXcQ',
-        title: 'Never Gonna Give You Up',
-        artist: 'Rick Astley',
-        album: 'Whenever You Need Somebody',
-        duration_text: '3:33',
-        duration_secs: 213,
-        thumbnail_url: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
-      },
-      {
-        video_id: 'MV_3Dpw-BRY',
-        title: 'Nightcall',
-        artist: 'Kavinsky',
-        album: 'OutRun',
-        duration_text: '4:18',
-        duration_secs: 258,
-        thumbnail_url: 'https://i.ytimg.com/vi/MV_3Dpw-BRY/hqdefault.jpg',
-      },
-      {
-        video_id: '4NRXx6U8ABQ',
-        title: 'Blinding Lights',
-        artist: 'The Weeknd',
-        album: 'After Hours',
-        duration_text: '3:20',
-        duration_secs: 200,
-        thumbnail_url: 'https://i.ytimg.com/vi/4NRXx6U8ABQ/hqdefault.jpg',
-      },
-    ],
-  },
-]
+function readStoredValue(key: string): string | null {
+  if (typeof window === 'undefined') return null
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
 
-const FALLBACK_PLAYLISTS: PlaylistItem[] = [
-  {
-    playlist_id: 'VLPL6NdkXsPL07KN01gH2vucrHCEyyNmVEx4',
-    title: 'Synthwave Gaming',
-    subtitle: '42 músicas',
-    track_count_text: '42 músicas',
-    thumbnail_url: 'https://i.ytimg.com/vi/MV_3Dpw-BRY/hqdefault.jpg',
-  },
-  {
-    playlist_id: 'VLPL4fGSI1pDJn6puJdseH2Rt9sMvt9E2M4i',
-    title: 'Foco profundo',
-    subtitle: '38 músicas',
-    track_count_text: '38 músicas',
-    thumbnail_url: 'https://i.ytimg.com/vi/hHW1oY26kxQ/hqdefault.jpg',
-  },
-  {
-    playlist_id: 'VLLM_ROADTRIP',
-    title: 'Viagem de carro',
-    subtitle: '73 músicas',
-    track_count_text: '73 músicas',
-    thumbnail_url: 'https://i.ytimg.com/vi/4NRXx6U8ABQ/hqdefault.jpg',
-  },
-  {
-    playlist_id: 'VLLM_WORKOUT',
-    title: 'Treino',
-    subtitle: '55 músicas',
-    track_count_text: '55 músicas',
-    thumbnail_url: 'https://i.ytimg.com/vi/FGBhQbmPwH8/hqdefault.jpg',
-  },
-]
-
-function buildFallbackLyrics(title: string, artist: string): TimedLyricLine[] {
-  const texts = [
-    `♪ ${title} — ${artist}`,
-    'Linha anterior da letra',
-    'Mais uma linha já cantada',
-    'A linha atual fica em destaque',
-    'A próxima linha aparece mais suave',
-    'E as seguintes vão esmaecendo',
-    'Rolando junto com a música',
-    'Até o fim da faixa',
-  ]
-  return texts.map((text, idx) => ({
-    timeSecs: idx * 6,
-    text,
-  }))
+function writeStoredValue(key: string, value: string) {
+  if (typeof window === 'undefined') return
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export const usePlayerStore = defineStore('player', () => {
-  // Theme state with localStorage persistence
-  const savedTheme = (
-    typeof window !== 'undefined' ? localStorage.getItem('ytm-theme') : null
-  ) as ThemeMode | null
+  // Theme state with localStorage + Rust persistence
+  const savedTheme = readStoredValue('ytm-theme') as ThemeMode | null
   const theme = ref<ThemeMode>(savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : 'dark')
+
+  // Language state defaulting to English ('en')
+  const savedLanguage = readStoredValue('ytm-language')
+  const language = ref<AppLanguage>(
+    savedLanguage === 'en' || savedLanguage === 'pt' ? savedLanguage : 'en'
+  )
 
   function applyThemeToDom(mode: ThemeMode) {
     if (typeof document === 'undefined') return
@@ -333,49 +269,36 @@ export const usePlayerStore = defineStore('player', () => {
       root.classList.add('light')
       root.classList.remove('dark')
     }
-    try {
-      localStorage.setItem('ytm-theme', mode)
-    } catch {
-      // Ignore storage errors
-    }
+    writeStoredValue('ytm-theme', mode)
   }
 
   applyThemeToDom(theme.value)
 
-  function toggleTheme() {
-    theme.value = theme.value === 'dark' ? 'light' : 'dark'
-    applyThemeToDom(theme.value)
-  }
-
-  function setTheme(mode: ThemeMode) {
-    theme.value = mode
-    applyThemeToDom(mode)
-  }
-
-  // Core Player State
-  const initialTrack = FALLBACK_HOME_SECTIONS[0].items[0]
+  // Core Player State (starts completely empty — ZERO mocked tracks)
   const isPlaying = ref(false)
-  const currentTrackTitle = ref(initialTrack.title)
-  const currentTrackArtist = ref(initialTrack.artist)
-  const currentThumbnailUrl = ref(initialTrack.thumbnail_url)
+  const currentTrackTitle = ref('')
+  const currentTrackArtist = ref('')
+  const currentThumbnailUrl = ref('')
   const volume = ref(0.8)
   const queueIndex = ref(0)
-  const queueLen = ref(FALLBACK_HOME_SECTIONS[0].items.length)
-  const videoId = ref(initialTrack.video_id)
+  const queueLen = ref(0)
+  const videoId = ref('')
   const positionSecs = ref(0)
-  const durationSecs = ref(initialTrack.duration_secs)
+  const durationSecs = ref(0)
   const isLoading = ref(false)
-  const audioQualityLabel = ref('M4A/AAC • RAM')
+  const audioQualityLabel = ref('')
   const bufferSizeMb = ref(0)
   const repeatMode = ref<RepeatMode>('off')
   const autoplayRadio = ref(true)
   const lowRamNoImages = ref(false)
   const errorMessage = ref<string | null>(null)
+  const queueSourceLabel = ref('')
+  const sleepTimerRemainingSecs = ref<number | null>(null)
   const isTauriConnected = ref(false)
   const lastSyncTimestamp = ref<string>('')
 
   // Right Panel, Fullscreen & Search Filter State
-  const queue = shallowRef<TrackItem[]>([...FALLBACK_HOME_SECTIONS[0].items])
+  const queue = shallowRef<TrackItem[]>([])
   const rightPanelOpen = ref(false)
   const rightPanelTab = ref<RightPanelTab>('queue')
   const isFullscreenPlayer = ref(false)
@@ -392,8 +315,23 @@ export const usePlayerStore = defineStore('player', () => {
   // Lyrics & Related Tracks State
   const lyrics = ref<LyricsData | null>(null)
   const isLoadingLyrics = ref(false)
-  const relatedTracks = shallowRef<TrackItem[]>([...FALLBACK_HOME_SECTIONS[0].items.slice(1)])
+  const relatedTracks = shallowRef<TrackItem[]>([])
   const isLoadingRelated = ref(false)
+  let relatedTracksForVideoId = ''
+
+  // UI Overlays & Cross-View Actions
+  const toasts = ref<ToastItem[]>([])
+  const contextMenu = ref<ContextMenuState>({ open: false, track: null, x: 0, y: 0 })
+  const playlistModal = ref<PlaylistModalState>({ open: false, pendingTrack: null })
+  const pendingArtistSearch = ref<string | null>(null)
+
+  // Listening Stats & Local Playlists State
+  const listeningStats = ref<ListeningStats | null>(null)
+  const statsPeriod = ref<StatsPeriod>('week')
+  const isLoadingStats = ref(false)
+  const isClearingStats = ref(false)
+  const recentTracks = shallowRef<TrackItem[]>([])
+  const localPlaylists = ref<LocalPlaylist[]>([])
 
   const currentTrackAlbum = computed(() => queue.value[queueIndex.value]?.album?.trim() || '')
 
@@ -401,17 +339,18 @@ export const usePlayerStore = defineStore('player', () => {
   const authStatus = ref<AuthStatus>({
     is_authenticated: false,
     sapisid_preview: '',
-    account_hint: 'Não conectado',
+    account_hint: '',
     auth_method: '',
     has_sapisid: false,
     updated_at: 0,
   })
   const authError = ref<string | null>(null)
-  const homeSections = shallowRef<HomeSection[]>([...FALLBACK_HOME_SECTIONS])
+  const homeSections = shallowRef<HomeSection[]>([])
   const exploreResults = shallowRef<TrackItem[]>([])
   const searchResults = shallowRef<TrackItem[]>([])
   const likedTracks = shallowRef<TrackItem[]>([])
-  const userPlaylists = shallowRef<PlaylistItem[]>([...FALLBACK_PLAYLISTS])
+  const userPlaylists = shallowRef<PlaylistItem[]>([])
+  const selectedPlaylistId = ref<string>('')
   const selectedPlaylistTracks = shallowRef<TrackItem[]>([])
   const selectedPlaylistTitle = ref<string>('')
   const activeContentRequests = ref(0)
@@ -420,7 +359,72 @@ export const usePlayerStore = defineStore('player', () => {
   let unlistenPlayerFn: UnlistenFn | null = null
   let unlistenAuthFn: UnlistenFn | null = null
   let unlistenQueueFn: UnlistenFn | null = null
+  let unlistenLikedFn: UnlistenFn | null = null
   let initPromise: Promise<void> | null = null
+
+  let toastSeq = 0
+  const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
+
+  function showToast(message: string, type: ToastType = 'success') {
+    const trimmed = message.trim()
+    if (!trimmed) return
+    const id = ++toastSeq
+    const next = [...toasts.value, { id, message: trimmed, type }]
+    while (next.length > 3) {
+      const removed = next.shift()
+      if (removed) {
+        const existingTimer = toastTimers.get(removed.id)
+        if (existingTimer) {
+          clearTimeout(existingTimer)
+          toastTimers.delete(removed.id)
+        }
+      }
+    }
+    toasts.value = next
+    const timer = setTimeout(() => {
+      dismissToast(id)
+    }, 2800)
+    toastTimers.set(id, timer)
+  }
+
+  function dismissToast(id: number) {
+    const timer = toastTimers.get(id)
+    if (timer) {
+      clearTimeout(timer)
+      toastTimers.delete(id)
+    }
+    toasts.value = toasts.value.filter((t) => t.id !== id)
+  }
+
+  function openContextMenu(track: TrackItem, x: number, y: number) {
+    contextMenu.value = { open: true, track, x, y }
+  }
+
+  function closeContextMenu() {
+    if (!contextMenu.value.open && !contextMenu.value.track) return
+    contextMenu.value = { open: false, track: null, x: 0, y: 0 }
+  }
+
+  function openPlaylistModal(pendingTrack?: TrackItem | null) {
+    playlistModal.value = { open: true, pendingTrack: pendingTrack ?? null }
+  }
+
+  function closePlaylistModal() {
+    playlistModal.value = { open: false, pendingTrack: null }
+  }
+
+  function requestArtistSearch(artistName: string) {
+    const trimmed = artistName.trim()
+    if (!trimmed) return
+    if (pendingArtistSearch.value === trimmed) {
+      pendingArtistSearch.value = null
+      queueMicrotask(() => {
+        pendingArtistSearch.value = trimmed
+      })
+    } else {
+      pendingArtistSearch.value = trimmed
+    }
+  }
 
   function applyRustState(state: RustPlayerState) {
     const previousVideoId = videoId.value
@@ -428,7 +432,8 @@ export const usePlayerStore = defineStore('player', () => {
     currentTrackTitle.value = state.current_track_title
     currentTrackArtist.value = state.current_track_artist
     currentThumbnailUrl.value =
-      state.current_thumbnail_url || `https://i.ytimg.com/vi/${state.video_id}/hqdefault.jpg`
+      state.current_thumbnail_url ||
+      (state.video_id ? `https://i.ytimg.com/vi/${state.video_id}/hqdefault.jpg` : '')
     volume.value = state.volume
     queueIndex.value = state.queue_index
     queueLen.value = state.queue_len ?? queue.value.length
@@ -442,11 +447,87 @@ export const usePlayerStore = defineStore('player', () => {
     autoplayRadio.value = state.autoplay_radio ?? true
     lowRamNoImages.value = state.low_ram_no_images ?? false
     errorMessage.value = state.error_message
+    queueSourceLabel.value = state.queue_source_label ?? ''
+    sleepTimerRemainingSecs.value = state.sleep_timer_remaining_secs ?? null
+
+    if (state.theme === 'light' || state.theme === 'dark') {
+      if (theme.value !== state.theme) {
+        theme.value = state.theme
+      }
+      applyThemeToDom(state.theme)
+    }
+
+    if (state.language === 'en' || state.language === 'pt') {
+      if (language.value !== state.language) {
+        language.value = state.language
+      }
+      writeStoredValue('ytm-language', state.language)
+    }
 
     if (state.video_id && state.video_id !== previousVideoId) {
       if (rightPanelTab.value !== 'lyrics' && !isFullscreenPlayer.value) {
         lyrics.value = null
       }
+    } else if (!state.video_id) {
+      lyrics.value = null
+      relatedTracks.value = []
+      relatedTracksForVideoId = ''
+    }
+  }
+
+  async function setTheme(mode: ThemeMode) {
+    theme.value = mode
+    applyThemeToDom(mode)
+    if (isTauriConnected.value) {
+      try {
+        const state = await invoke<RustPlayerState>('set_theme', { theme: mode })
+        applyRustState(state)
+      } catch (err) {
+        errorMessage.value = String(err)
+      }
+    }
+  }
+
+  async function toggleTheme() {
+    await setTheme(theme.value === 'dark' ? 'light' : 'dark')
+  }
+
+  async function setLanguage(lang: AppLanguage) {
+    const normalized: AppLanguage = lang === 'pt' ? 'pt' : 'en'
+    language.value = normalized
+    writeStoredValue('ytm-language', normalized)
+    if (isTauriConnected.value) {
+      try {
+        const state = await invoke<RustPlayerState>('set_language', { language: normalized })
+        applyRustState(state)
+      } catch (err) {
+        errorMessage.value = String(err)
+      }
+    }
+  }
+
+  async function toggleLanguage() {
+    await setLanguage(language.value === 'en' ? 'pt' : 'en')
+  }
+
+  async function setSleepTimer(minutes: number | null) {
+    const normalized = minutes && minutes > 0 ? Math.floor(minutes) : null
+    if (isTauriConnected.value) {
+      try {
+        const state = await invoke<RustPlayerState>('set_sleep_timer', { minutes: normalized })
+        applyRustState(state)
+      } catch (err) {
+        errorMessage.value = String(err)
+        return
+      }
+    } else {
+      sleepTimerRemainingSecs.value = normalized ? normalized * 60 : null
+    }
+
+    if (normalized) {
+      showToast(translate(language.value, 'toast.sleepTimerSet', { mins: normalized }), 'info')
+    } else {
+      showToast(translate(language.value, 'toast.sleepTimerCancelled'), 'info')
     }
   }
 
@@ -471,6 +552,14 @@ export const usePlayerStore = defineStore('player', () => {
           })
         }
 
+        if (!unlistenLikedFn) {
+          unlistenLikedFn = await listen<TrackItem[]>('liked-tracks-changed', (event) => {
+            if (Array.isArray(event.payload)) {
+              likedTracks.value = event.payload
+            }
+          })
+        }
+
         if (!unlistenAuthFn) {
           unlistenAuthFn = await listen<AuthStatus>('auth-state-changed', (event) => {
             authStatus.value = event.payload
@@ -485,11 +574,10 @@ export const usePlayerStore = defineStore('player', () => {
         applyRustState(state)
         isTauriConnected.value = true
       } catch {
-        // Browser preview fallback outside Tauri runtime
+        // Browser preview fallback outside Tauri runtime (zero mock tracks)
         cleanupStore()
         isTauriConnected.value = false
         lastSyncTimestamp.value = new Date().toLocaleTimeString()
-        refreshRelatedTracks()
         return
       }
 
@@ -502,7 +590,12 @@ export const usePlayerStore = defineStore('player', () => {
       }
 
       await fetchQueue()
-      await Promise.all([loadHomeFeed(), loadLikedMusic(), loadUserPlaylists()])
+      await Promise.all([
+        loadHomeFeed(),
+        loadLikedMusic(),
+        loadUserPlaylists(),
+        loadListeningStats('week'),
+      ])
     })().finally(() => {
       initPromise = null
     })
@@ -514,7 +607,7 @@ export const usePlayerStore = defineStore('player', () => {
     if (!isTauriConnected.value) return
     try {
       const items = await invoke<TrackItem[]>('get_queue')
-      if (items && items.length > 0) {
+      if (Array.isArray(items)) {
         queue.value = items
         queueLen.value = items.length
       }
@@ -594,47 +687,32 @@ export const usePlayerStore = defineStore('player', () => {
             raw.source_label ??
             (hasLyrics
               ? isSynced
-                ? 'Sincronizada (LRCLIB)'
-                : 'Letra não sincronizada (estimada)'
-              : 'Letra indisponível para esta faixa'),
+                ? translate(language.value, 'lyrics.syncedBadge')
+                : translate(language.value, 'lyrics.estimatedBadge')
+              : translate(language.value, 'lyrics.unavailable')),
         }
       } else {
         if (requestId !== latestLyricsRequestId) return
-        if (targetVideoId && videoId.value && videoId.value !== targetVideoId) return
-
-        const previewTimed = buildFallbackLyrics(targetTitle, targetArtist)
-        lyrics.value = {
-          videoId: targetVideoId,
-          hasLyrics: true,
-          isSynced: true,
-          lines: previewTimed.map((l) => l.text),
-          timedLines: previewTimed,
-          sourceLabel: 'Prévia sincronizada (navegador)',
-        }
-      }
-    } catch {
-      if (requestId !== latestLyricsRequestId) return
-      if (targetVideoId && videoId.value && videoId.value !== targetVideoId) return
-
-      if (isTauriConnected.value) {
         lyrics.value = {
           videoId: targetVideoId,
           hasLyrics: false,
           isSynced: false,
           lines: [],
           timedLines: [],
-          sourceLabel: 'Não foi possível carregar a letra',
+          sourceLabel: translate(language.value, 'lyrics.unavailable'),
         }
-      } else {
-        const previewTimed = buildFallbackLyrics(targetTitle, targetArtist)
-        lyrics.value = {
-          videoId: targetVideoId,
-          hasLyrics: true,
-          isSynced: true,
-          lines: previewTimed.map((l) => l.text),
-          timedLines: previewTimed,
-          sourceLabel: 'Prévia sincronizada (navegador)',
-        }
+      }
+    } catch {
+      if (requestId !== latestLyricsRequestId) return
+      if (targetVideoId && videoId.value && videoId.value !== targetVideoId) return
+
+      lyrics.value = {
+        videoId: targetVideoId,
+        hasLyrics: false,
+        isSynced: false,
+        lines: [],
+        timedLines: [],
+        sourceLabel: translate(language.value, 'lyrics.unavailable'),
       }
     } finally {
       if (requestId === latestLyricsRequestId) {
@@ -643,26 +721,79 @@ export const usePlayerStore = defineStore('player', () => {
     }
   }
 
-  function refreshRelatedTracks() {
-    const allHome = homeSections.value.flatMap((s) => s.items)
-    const pool = [...allHome, ...searchResults.value, ...queue.value]
-    const seen = new Set<string>()
-    const filtered: TrackItem[] = []
-    for (const item of pool) {
-      if (item.video_id !== videoId.value && !seen.has(item.video_id)) {
-        seen.add(item.video_id)
-        filtered.push(item)
+  let latestRelatedRequestId = 0
+  async function refreshRelatedTracks(targetVideoId?: string, force = false) {
+    const vid = (targetVideoId ?? videoId.value).trim()
+    if (!vid) {
+      latestRelatedRequestId += 1
+      relatedTracks.value = []
+      relatedTracksForVideoId = ''
+      isLoadingRelated.value = false
+      return
+    }
+
+    if (!force && relatedTracksForVideoId === vid && relatedTracks.value.length > 0) {
+      return
+    }
+
+    if (!isTauriConnected.value) {
+      relatedTracks.value = []
+      relatedTracksForVideoId = ''
+      isLoadingRelated.value = false
+      return
+    }
+
+    const requestId = ++latestRelatedRequestId
+    isLoadingRelated.value = true
+    try {
+      const items = await invoke<TrackItem[]>('get_related_tracks', { videoId: vid })
+      if (requestId !== latestRelatedRequestId) return
+      if (!targetVideoId && videoId.value && videoId.value !== vid) return
+      relatedTracks.value = Array.isArray(items) ? items : []
+      relatedTracksForVideoId = vid
+    } catch {
+      if (requestId !== latestRelatedRequestId) return
+      relatedTracks.value = []
+      relatedTracksForVideoId = ''
+    } finally {
+      if (requestId === latestRelatedRequestId) {
+        isLoadingRelated.value = false
       }
     }
-    relatedTracks.value =
-      filtered.length > 0 ? filtered.slice(0, 10) : FALLBACK_HOME_SECTIONS[0].items
+  }
+
+  let latestRecentRequestId = 0
+  async function refreshRecentTracks() {
+    if (!isTauriConnected.value) return
+    const requestId = ++latestRecentRequestId
+    try {
+      const stats = await invoke<ListeningStats>('get_listening_stats', { period: 'all' })
+      if (requestId !== latestRecentRequestId) return
+      if (stats && Array.isArray(stats.recent_tracks)) {
+        recentTracks.value = stats.recent_tracks.map((r) => r.track)
+      }
+    } catch {
+      // Non-fatal background refresh
+    }
   }
 
   watch(videoId, (newVid) => {
-    if (newVid && (rightPanelTab.value === 'lyrics' || isFullscreenPlayer.value)) {
+    if (!newVid) {
+      lyrics.value = null
+      relatedTracks.value = []
+      relatedTracksForVideoId = ''
+      return
+    }
+    if (rightPanelTab.value === 'lyrics' || isFullscreenPlayer.value) {
       fetchLyrics(newVid, currentTrackTitle.value, currentTrackArtist.value)
     }
-    refreshRelatedTracks()
+    if ((rightPanelOpen.value && rightPanelTab.value === 'related') || isFullscreenPlayer.value) {
+      refreshRelatedTracks(newVid, true)
+    } else {
+      relatedTracks.value = []
+      relatedTracksForVideoId = ''
+    }
+    refreshRecentTracks()
   })
 
   async function playQueueIndex(index: number) {
@@ -682,7 +813,7 @@ export const usePlayerStore = defineStore('player', () => {
       currentTrackArtist.value = chosen.artist
       currentThumbnailUrl.value = chosen.thumbnail_url
       positionSecs.value = 0
-      durationSecs.value = chosen.duration_secs || 200
+      durationSecs.value = chosen.duration_secs || 0
       isPlaying.value = true
     }
   }
@@ -696,14 +827,27 @@ export const usePlayerStore = defineStore('player', () => {
       } catch (err) {
         errorMessage.value = String(err)
       }
-    } else if (queue.value.length > 1) {
+    } else if (index >= 0 && index < queue.value.length) {
       const newQ = [...queue.value]
       newQ.splice(index, 1)
       queue.value = newQ
-      if (index < queueIndex.value) {
-        queueIndex.value = Math.max(0, queueIndex.value - 1)
+      if (newQ.length === 0) {
+        queueIndex.value = 0
+        queueLen.value = 0
+        videoId.value = ''
+        currentTrackTitle.value = ''
+        currentTrackArtist.value = ''
+        currentThumbnailUrl.value = ''
+        isPlaying.value = false
+        queueSourceLabel.value = ''
+      } else {
+        if (index < queueIndex.value) {
+          queueIndex.value = Math.max(0, queueIndex.value - 1)
+        } else if (queueIndex.value >= newQ.length) {
+          queueIndex.value = newQ.length - 1
+        }
+        queueLen.value = newQ.length
       }
-      queueLen.value = queue.value.length
     }
   }
 
@@ -722,6 +866,10 @@ export const usePlayerStore = defineStore('player', () => {
         queue.value = [current]
         queueIndex.value = 0
         queueLen.value = 1
+      } else {
+        queue.value = []
+        queueIndex.value = 0
+        queueLen.value = 0
       }
     }
   }
@@ -827,8 +975,12 @@ export const usePlayerStore = defineStore('player', () => {
     if (initialTab) {
       rightPanelTab.value = initialTab
     }
-    if (isFullscreenPlayer.value && rightPanelTab.value === 'lyrics') {
-      fetchLyrics()
+    if (isFullscreenPlayer.value) {
+      if (rightPanelTab.value === 'lyrics') {
+        fetchLyrics()
+      } else if (rightPanelTab.value === 'related') {
+        refreshRelatedTracks()
+      }
     }
   }
 
@@ -850,11 +1002,16 @@ export const usePlayerStore = defineStore('player', () => {
     }
     if (!target.video_id) return
 
-    if (likedTrackIds.value.has(target.video_id)) {
+    const wasLiked = likedTrackIds.value.has(target.video_id)
+    if (wasLiked) {
       likedTracks.value = likedTracks.value.filter((t) => t.video_id !== target.video_id)
     } else {
       likedTracks.value = [target, ...likedTracks.value]
     }
+    showToast(
+      translate(language.value, wasLiked ? 'toast.removedFromLiked' : 'toast.addedToLiked'),
+      wasLiked ? 'info' : 'success'
+    )
 
     if (isTauriConnected.value) {
       try {
@@ -868,10 +1025,82 @@ export const usePlayerStore = defineStore('player', () => {
     }
   }
 
+  async function playNextInQueue(track: TrackItem) {
+    if (!track.video_id?.trim()) return
+    if (isTauriConnected.value) {
+      try {
+        const updated = await invoke<TrackItem[]>('play_next_in_queue', { track })
+        if (Array.isArray(updated)) {
+          queue.value = updated
+          queueLen.value = updated.length
+        }
+        showToast(translate(language.value, 'toast.playingNext'), 'success')
+      } catch (err) {
+        errorMessage.value = String(err)
+      }
+      return
+    }
+
+    const existingIdx = queue.value.findIndex((t) => t.video_id === track.video_id)
+    const nextQ = [...queue.value]
+    let curIdx = queueIndex.value
+    if (nextQ.length === 0) {
+      queue.value = [track]
+      queueIndex.value = 0
+      queueLen.value = 1
+      videoId.value = track.video_id
+      currentTrackTitle.value = track.title
+      currentTrackArtist.value = track.artist
+      currentThumbnailUrl.value = track.thumbnail_url
+      durationSecs.value = track.duration_secs || 0
+    } else {
+      if (existingIdx !== -1 && existingIdx !== curIdx) {
+        nextQ.splice(existingIdx, 1)
+        if (existingIdx < curIdx) curIdx = Math.max(0, curIdx - 1)
+      }
+      if (existingIdx !== curIdx) {
+        nextQ.splice(Math.min(curIdx + 1, nextQ.length), 0, track)
+      }
+      queue.value = nextQ
+      queueIndex.value = curIdx
+      queueLen.value = nextQ.length
+    }
+    showToast(translate(language.value, 'toast.playingNext'), 'success')
+  }
+
   async function addToQueue(track: TrackItem) {
+    if (!track.video_id?.trim()) return
+    const alreadyInQueue = queue.value.some((t) => t.video_id === track.video_id)
     if (isTauriConnected.value) {
       try {
         const updated = await invoke<TrackItem[]>('add_to_queue', { track })
+        if (Array.isArray(updated)) {
+          queue.value = updated
+          queueLen.value = updated.length
+        }
+        showToast(
+          translate(language.value, alreadyInQueue ? 'toast.alreadyInQueue' : 'toast.addedToQueue'),
+          alreadyInQueue ? 'info' : 'success'
+        )
+      } catch (err) {
+        errorMessage.value = String(err)
+      }
+      return
+    }
+    if (alreadyInQueue) {
+      showToast(translate(language.value, 'toast.alreadyInQueue'), 'info')
+      return
+    }
+    queue.value = [...queue.value, track]
+    queueLen.value = queue.value.length
+    showToast(translate(language.value, 'toast.addedToQueue'), 'success')
+  }
+
+  async function moveQueueItem(fromIndex: number, toIndex: number) {
+    if (fromIndex === toIndex) return
+    if (isTauriConnected.value) {
+      try {
+        const updated = await invoke<TrackItem[]>('move_queue_item', { fromIndex, toIndex })
         if (Array.isArray(updated)) {
           queue.value = updated
           queueLen.value = updated.length
@@ -881,38 +1110,350 @@ export const usePlayerStore = defineStore('player', () => {
       }
       return
     }
-    if (queue.value.some((t) => t.video_id === track.video_id)) return
-    queue.value = [...queue.value, track]
-    queueLen.value = queue.value.length
+
+    if (
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= queue.value.length ||
+      toIndex >= queue.value.length
+    ) {
+      return
+    }
+    const nextQ = [...queue.value]
+    const [moved] = nextQ.splice(fromIndex, 1)
+    nextQ.splice(toIndex, 0, moved)
+    let cur = queueIndex.value
+    if (cur === fromIndex) {
+      cur = toIndex
+    } else if (fromIndex < cur && toIndex >= cur) {
+      cur -= 1
+    } else if (fromIndex > cur && toIndex <= cur) {
+      cur += 1
+    }
+    queue.value = nextQ
+    queueIndex.value = cur
+    queueLen.value = nextQ.length
+  }
+
+  async function playTrackWithRadio(track: TrackItem, sourceLabel?: string) {
+    if (!track.video_id?.trim()) return
+    if (isTauriConnected.value) {
+      try {
+        const state = await invoke<RustPlayerState>('play_track_with_radio', {
+          track,
+          sourceLabel: sourceLabel ?? null,
+        })
+        applyRustState(state)
+      } catch (err) {
+        errorMessage.value = String(err)
+      }
+      return
+    }
+
+    queue.value = [track]
+    queueLen.value = 1
+    queueIndex.value = 0
+    videoId.value = track.video_id
+    currentTrackTitle.value = track.title
+    currentTrackArtist.value = track.artist
+    currentThumbnailUrl.value = track.thumbnail_url
+    positionSecs.value = 0
+    durationSecs.value = track.duration_secs || 0
+    autoplayRadio.value = true
+    queueSourceLabel.value =
+      sourceLabel?.trim() || (track.artist ? `Radio • ${track.artist}` : 'Radio')
+    isPlaying.value = true
   }
 
   async function startRadioFromTrack(seedTrack?: TrackItem) {
-    const base: TrackItem = seedTrack ?? {
+    const target: TrackItem = seedTrack ?? {
       video_id: videoId.value,
       title: currentTrackTitle.value,
       artist: currentTrackArtist.value,
-      album: 'Rádio Infinita',
+      album: currentTrackAlbum.value || '',
       duration_text: formatTime(durationSecs.value),
       duration_secs: durationSecs.value,
       thumbnail_url: currentThumbnailUrl.value,
     }
-    if (!autoplayRadio.value) {
-      await toggleAutoplayRadio()
+    if (!target.video_id?.trim()) return
+    await playTrackWithRadio(target)
+  }
+
+  let latestStatsRequestId = 0
+  async function loadListeningStats(period?: StatsPeriod): Promise<boolean> {
+    const resolvedPeriod = period ?? statsPeriod.value
+    statsPeriod.value = resolvedPeriod
+    const requestId = ++latestStatsRequestId
+
+    if (!isTauriConnected.value) {
+      isLoadingStats.value = false
+      listeningStats.value = {
+        period: resolvedPeriod,
+        total_plays: 0,
+        total_listened_secs: 0,
+        unique_tracks: 0,
+        unique_artists: 0,
+        top_tracks: [],
+        top_artists: [],
+        recent_tracks: [],
+      }
+      return true
     }
-    const pool = [
-      base,
-      ...relatedTracks.value.filter((t) => t.video_id !== base.video_id),
-      ...homeSections.value.flatMap((s) => s.items).filter((t) => t.video_id !== base.video_id),
-    ]
-    const unique: TrackItem[] = []
-    const seen = new Set<string>()
-    for (const item of pool) {
-      if (!seen.has(item.video_id)) {
-        seen.add(item.video_id)
-        unique.push(item)
+
+    isLoadingStats.value = true
+    try {
+      const stats = await invoke<ListeningStats>('get_listening_stats', {
+        period: resolvedPeriod,
+      })
+      if (requestId !== latestStatsRequestId) return false
+      listeningStats.value = stats
+      if (stats.recent_tracks.length > 0 || resolvedPeriod === 'all') {
+        recentTracks.value = stats.recent_tracks.map((r) => r.track)
+      } else if (recentTracks.value.length === 0) {
+        refreshRecentTracks()
+      }
+      return true
+    } catch (err) {
+      if (requestId !== latestStatsRequestId) return false
+      errorMessage.value = String(err)
+      return false
+    } finally {
+      if (requestId === latestStatsRequestId) {
+        isLoadingStats.value = false
       }
     }
-    await playTrackList(unique.slice(0, 12), 0)
+  }
+
+  async function clearListeningHistory(): Promise<boolean> {
+    if (isClearingStats.value) return false
+    isClearingStats.value = true
+    latestStatsRequestId += 1
+    latestRecentRequestId += 1
+    isLoadingStats.value = false
+    try {
+      if (isTauriConnected.value) {
+        await invoke('clear_listening_history')
+      }
+      latestStatsRequestId += 1
+      latestRecentRequestId += 1
+      listeningStats.value = {
+        period: statsPeriod.value,
+        total_plays: 0,
+        total_listened_secs: 0,
+        unique_tracks: 0,
+        unique_artists: 0,
+        top_tracks: [],
+        top_artists: [],
+        recent_tracks: [],
+      }
+      recentTracks.value = []
+      showToast(translate(language.value, 'toast.historyCleared'), 'info')
+      return true
+    } catch (err) {
+      errorMessage.value = String(err)
+      return false
+    } finally {
+      isClearingStats.value = false
+    }
+  }
+
+  async function loadLocalPlaylists() {
+    if (!isTauriConnected.value) return
+    try {
+      const lists = await invoke<LocalPlaylist[]>('get_local_playlists')
+      if (Array.isArray(lists)) {
+        localPlaylists.value = lists
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  async function createPlaylist(
+    title: string,
+    syncYoutube = false,
+    initialTrack?: TrackItem | null
+  ): Promise<PlaylistItem | null> {
+    const trimmed = title.trim()
+    if (!trimmed) return null
+
+    if (isTauriConnected.value) {
+      try {
+        const created = await invoke<PlaylistItem>('create_playlist', {
+          title: trimmed,
+          syncYoutube,
+        })
+        if (initialTrack && initialTrack.video_id?.trim()) {
+          await invoke('add_track_to_playlist', {
+            playlistId: created.playlist_id,
+            track: initialTrack,
+          })
+        }
+        await loadUserPlaylists()
+        showToast(
+          translate(language.value, 'toast.playlistCreated', { name: created.title }),
+          'success'
+        )
+        return created
+      } catch (err) {
+        errorMessage.value = String(err)
+        throw err
+      }
+    }
+
+    const id = `LOCAL_${Date.now()}`
+    const tracks = initialTrack ? [initialTrack] : []
+    const localPl: LocalPlaylist = {
+      id,
+      title: trimmed,
+      tracks,
+      created_at_unix: Math.floor(Date.now() / 1000),
+    }
+    localPlaylists.value = [...localPlaylists.value, localPl]
+    const item: PlaylistItem = {
+      playlist_id: id,
+      title: trimmed,
+      subtitle: translate(language.value, 'library.localPlaylist'),
+      track_count_text: translate(language.value, 'library.tracksCount', { n: tracks.length }),
+      thumbnail_url: initialTrack?.thumbnail_url || '',
+    }
+    userPlaylists.value = [item, ...userPlaylists.value]
+    showToast(translate(language.value, 'toast.playlistCreated', { name: trimmed }), 'success')
+    return item
+  }
+
+  async function addTrackToPlaylist(
+    playlistId: string,
+    track: TrackItem,
+    playlistTitle?: string
+  ) {
+    if (!playlistId.trim() || !track.video_id?.trim()) return
+    const resolvedName =
+      playlistTitle ||
+      userPlaylists.value.find((p) => p.playlist_id === playlistId)?.title ||
+      playlistId
+
+    if (isTauriConnected.value) {
+      try {
+        await invoke('add_track_to_playlist', { playlistId, track })
+        await loadUserPlaylists()
+        if (selectedPlaylistId.value === playlistId) {
+          const current = userPlaylists.value.find((p) => p.playlist_id === playlistId)
+          if (current) {
+            await loadPlaylistTracks(current)
+          }
+        }
+        showToast(
+          translate(language.value, 'toast.addedToPlaylist', { name: resolvedName }),
+          'success'
+        )
+      } catch (err) {
+        errorMessage.value = String(err)
+      }
+      return
+    }
+
+    const target = localPlaylists.value.find((p) => p.id === playlistId)
+    if (target && !target.tracks.some((t) => t.video_id === track.video_id)) {
+      target.tracks = [...target.tracks, track]
+      if (selectedPlaylistId.value === playlistId) {
+        selectedPlaylistTracks.value = [...target.tracks]
+      }
+    }
+    showToast(
+      translate(language.value, 'toast.addedToPlaylist', { name: resolvedName }),
+      'success'
+    )
+  }
+
+  async function removeTrackFromPlaylist(playlistId: string, targetVideoId: string) {
+    if (!playlistId.trim() || !targetVideoId.trim()) return
+    if (isTauriConnected.value) {
+      try {
+        const updated = await invoke<TrackItem[]>('remove_track_from_playlist', {
+          playlistId,
+          videoId: targetVideoId,
+        })
+        selectedPlaylistTracks.value = Array.isArray(updated) ? updated : []
+        await loadUserPlaylists()
+        showToast(translate(language.value, 'toast.removedFromPlaylist'), 'info')
+      } catch (err) {
+        errorMessage.value = String(err)
+      }
+      return
+    }
+
+    const target = localPlaylists.value.find((p) => p.id === playlistId)
+    if (target) {
+      target.tracks = target.tracks.filter((t) => t.video_id !== targetVideoId)
+      selectedPlaylistTracks.value = [...target.tracks]
+    }
+    showToast(translate(language.value, 'toast.removedFromPlaylist'), 'info')
+  }
+
+  async function deleteLocalPlaylist(playlistId: string) {
+    if (!playlistId.trim()) return
+    if (isTauriConnected.value) {
+      try {
+        const remaining = await invoke<LocalPlaylist[]>('delete_local_playlist', { playlistId })
+        if (Array.isArray(remaining)) {
+          localPlaylists.value = remaining
+        }
+        if (selectedPlaylistId.value === playlistId) {
+          selectedPlaylistId.value = ''
+          selectedPlaylistTitle.value = ''
+          selectedPlaylistTracks.value = []
+        }
+        await loadUserPlaylists()
+        showToast(translate(language.value, 'toast.playlistDeleted'), 'info')
+      } catch (err) {
+        errorMessage.value = String(err)
+      }
+      return
+    }
+
+    localPlaylists.value = localPlaylists.value.filter((p) => p.id !== playlistId)
+    userPlaylists.value = userPlaylists.value.filter((p) => p.playlist_id !== playlistId)
+    if (selectedPlaylistId.value === playlistId) {
+      selectedPlaylistId.value = ''
+      selectedPlaylistTitle.value = ''
+      selectedPlaylistTracks.value = []
+    }
+    showToast(translate(language.value, 'toast.playlistDeleted'), 'info')
+  }
+
+  async function copyTrackLink(track: TrackItem) {
+    if (!track.video_id?.trim()) return
+    const url = `https://music.youtube.com/watch?v=${track.video_id.trim()}`
+    let copied = false
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url)
+        copied = true
+      }
+    } catch {
+      copied = false
+    }
+
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const textarea = document.createElement('textarea')
+        textarea.value = url
+        textarea.style.position = 'fixed'
+        textarea.style.opacity = '0'
+        document.body.appendChild(textarea)
+        textarea.focus()
+        textarea.select()
+        copied = document.execCommand('copy')
+        document.body.removeChild(textarea)
+      } catch {
+        copied = false
+      }
+    }
+
+    if (copied) {
+      showToast(translate(language.value, 'toast.linkCopied'), 'success')
+    }
   }
 
   async function dismissError() {
@@ -969,20 +1510,8 @@ export const usePlayerStore = defineStore('player', () => {
     activeContentRequests.value += 1
     try {
       const sections = await invoke<HomeSection[]>('get_home_feed')
-      if (sections && sections.length > 0) {
+      if (Array.isArray(sections)) {
         homeSections.value = sections
-        const firstItems = sections.flatMap((s) => s.items)
-        if (!isPlaying.value && queue.value.length === 0 && firstItems.length > 0) {
-          queue.value = firstItems.slice(0, 8)
-          queueLen.value = queue.value.length
-          const first = queue.value[0]
-          videoId.value = first.video_id
-          currentTrackTitle.value = first.title
-          currentTrackArtist.value = first.artist
-          currentThumbnailUrl.value = first.thumbnail_url
-          durationSecs.value = first.duration_secs || 200
-        }
-        refreshRelatedTracks()
       }
     } catch (err) {
       errorMessage.value = String(err)
@@ -995,15 +1524,7 @@ export const usePlayerStore = defineStore('player', () => {
     const trimmed = query.trim()
     if (!trimmed) return []
     if (!isTauriConnected.value) {
-      const qLower = trimmed.toLowerCase()
-      const all = homeSections.value.flatMap((s) => s.items)
-      const matches = all.filter(
-        (t) =>
-          t.title.toLowerCase().includes(qLower) ||
-          t.artist.toLowerCase().includes(qLower) ||
-          t.album.toLowerCase().includes(qLower)
-      )
-      return matches.length > 0 ? matches : all
+      return []
     }
     try {
       return await invoke<TrackItem[]>('search_youtube_music', {
@@ -1016,7 +1537,7 @@ export const usePlayerStore = defineStore('player', () => {
     }
   }
 
-  async function loadExploreFeed(query = 'Novos lançamentos música') {
+  async function loadExploreFeed(query = 'New music releases') {
     activeContentRequests.value += 1
     try {
       exploreResults.value = await queryTracks(query, 'all')
@@ -1036,7 +1557,6 @@ export const usePlayerStore = defineStore('player', () => {
     activeContentRequests.value += 1
     try {
       searchResults.value = await queryTracks(trimmed, searchFilter.value)
-      refreshRelatedTracks()
     } catch (err) {
       errorMessage.value = String(err)
     } finally {
@@ -1063,9 +1583,27 @@ export const usePlayerStore = defineStore('player', () => {
     if (!isTauriConnected.value) return
     activeContentRequests.value += 1
     try {
-      const lists = await invoke<PlaylistItem[]>('get_user_playlists')
-      if (lists && lists.length > 0) {
-        userPlaylists.value = lists
+      const [listsRes] = await Promise.allSettled([
+        invoke<PlaylistItem[]>('get_user_playlists'),
+        loadLocalPlaylists(),
+      ])
+      if (listsRes.status === 'fulfilled' && Array.isArray(listsRes.value)) {
+        userPlaylists.value = listsRes.value
+      } else if (listsRes.status === 'rejected') {
+        // Keep local playlists visible if remote Innertube fetch fails
+        if (localPlaylists.value.length > 0) {
+          userPlaylists.value = localPlaylists.value.map((lp) => ({
+            playlist_id: lp.id,
+            title: lp.title,
+            subtitle: translate(language.value, 'library.localPlaylist'),
+            track_count_text: translate(language.value, 'library.tracksCount', {
+              n: lp.tracks.length,
+            }),
+            thumbnail_url: lp.tracks[0]?.thumbnail_url || '',
+          }))
+        } else {
+          userPlaylists.value = []
+        }
       }
     } catch (err) {
       errorMessage.value = String(err)
@@ -1075,9 +1613,11 @@ export const usePlayerStore = defineStore('player', () => {
   }
 
   async function loadPlaylistTracks(playlist: PlaylistItem) {
+    selectedPlaylistId.value = playlist.playlist_id
     selectedPlaylistTitle.value = playlist.title
     if (!isTauriConnected.value) {
-      selectedPlaylistTracks.value = homeSections.value.flatMap((s) => s.items)
+      const local = localPlaylists.value.find((p) => p.id === playlist.playlist_id)
+      selectedPlaylistTracks.value = local ? [...local.tracks] : []
       return
     }
     activeContentRequests.value += 1
@@ -1092,29 +1632,32 @@ export const usePlayerStore = defineStore('player', () => {
     }
   }
 
-  async function playTrackList(tracks: TrackItem[], startIndex: number) {
+  async function playTrackList(tracks: TrackItem[], startIndex = 0, sourceLabel?: string) {
     if (!tracks.length) return
     if (isTauriConnected.value) {
       try {
         const state = await invoke<RustPlayerState>('play_track_list', {
           tracks,
           startIndex,
+          sourceLabel: sourceLabel ?? null,
         })
         applyRustState(state)
       } catch (err) {
         errorMessage.value = String(err)
       }
     } else {
+      const safeStart = Math.max(0, Math.min(startIndex, tracks.length - 1))
       queue.value = [...tracks]
       queueLen.value = tracks.length
-      queueIndex.value = startIndex
-      const chosen = tracks[startIndex] ?? tracks[0]
+      queueIndex.value = safeStart
+      const chosen = tracks[safeStart] ?? tracks[0]
       videoId.value = chosen.video_id
       currentTrackTitle.value = chosen.title
       currentTrackArtist.value = chosen.artist
       currentThumbnailUrl.value = chosen.thumbnail_url
       positionSecs.value = 0
-      durationSecs.value = chosen.duration_secs || 200
+      durationSecs.value = chosen.duration_secs || 0
+      queueSourceLabel.value = sourceLabel?.trim() || 'Queue'
       isPlaying.value = true
     }
   }
@@ -1127,7 +1670,7 @@ export const usePlayerStore = defineStore('player', () => {
       } catch (err) {
         errorMessage.value = String(err)
       }
-    } else {
+    } else if (videoId.value) {
       isPlaying.value = !isPlaying.value
     }
   }
@@ -1147,7 +1690,7 @@ export const usePlayerStore = defineStore('player', () => {
       currentTrackArtist.value = next.artist
       currentThumbnailUrl.value = next.thumbnail_url
       videoId.value = next.video_id
-      durationSecs.value = next.duration_secs || 200
+      durationSecs.value = next.duration_secs || 0
       positionSecs.value = 0
       isPlaying.value = true
     }
@@ -1168,7 +1711,7 @@ export const usePlayerStore = defineStore('player', () => {
       currentTrackArtist.value = prev.artist
       currentThumbnailUrl.value = prev.thumbnail_url
       videoId.value = prev.video_id
-      durationSecs.value = prev.duration_secs || 200
+      durationSecs.value = prev.duration_secs || 0
       positionSecs.value = 0
       isPlaying.value = true
     }
@@ -1232,16 +1775,27 @@ export const usePlayerStore = defineStore('player', () => {
       unlistenQueueFn()
       unlistenQueueFn = null
     }
+    if (unlistenLikedFn) {
+      unlistenLikedFn()
+      unlistenLikedFn = null
+    }
     if (unlistenAuthFn) {
       unlistenAuthFn()
       unlistenAuthFn = null
     }
+    for (const timer of toastTimers.values()) {
+      clearTimeout(timer)
+    }
+    toastTimers.clear()
   }
 
   return {
     theme,
     toggleTheme,
     setTheme,
+    language,
+    setLanguage,
+    toggleLanguage,
     isPlaying,
     currentTrackTitle,
     currentTrackArtist,
@@ -1259,6 +1813,8 @@ export const usePlayerStore = defineStore('player', () => {
     repeatMode,
     autoplayRadio,
     lowRamNoImages,
+    queueSourceLabel,
+    sleepTimerRemainingSecs,
     queue,
     rightPanelOpen,
     rightPanelTab,
@@ -1279,14 +1835,33 @@ export const usePlayerStore = defineStore('player', () => {
     searchResults,
     likedTracks,
     userPlaylists,
+    localPlaylists,
+    selectedPlaylistId,
     selectedPlaylistTracks,
     selectedPlaylistTitle,
     isFetchingContent,
+    toasts,
+    contextMenu,
+    playlistModal,
+    listeningStats,
+    statsPeriod,
+    isLoadingStats,
+    isClearingStats,
+    recentTracks,
+    pendingArtistSearch,
     formatTime,
+    showToast,
+    dismissToast,
+    openContextMenu,
+    closeContextMenu,
+    openPlaylistModal,
+    closePlaylistModal,
+    requestArtistSearch,
     initStore,
     fetchQueue,
     fetchLyrics,
     refreshRelatedTracks,
+    refreshRecentTracks,
     playQueueIndex,
     removeFromQueue,
     clearQueue,
@@ -1294,14 +1869,27 @@ export const usePlayerStore = defineStore('player', () => {
     cycleRepeatMode,
     toggleAutoplayRadio,
     toggleLowRamImages,
+    setSleepTimer,
     toggleQueueDrawer,
     openRightPanel,
     setRightPanelTab,
     toggleFullscreenPlayer,
     isTrackLiked,
     toggleLikeTrack,
+    playNextInQueue,
     addToQueue,
+    moveQueueItem,
+    playTrackWithRadio,
+    playTrackList,
     startRadioFromTrack,
+    loadListeningStats,
+    clearListeningHistory,
+    loadLocalPlaylists,
+    createPlaylist,
+    addTrackToPlaylist,
+    removeTrackFromPlaylist,
+    deleteLocalPlaylist,
+    copyTrackLink,
     dismissError,
     openLoginWindow,
     setManualCookie,
@@ -1313,7 +1901,6 @@ export const usePlayerStore = defineStore('player', () => {
     loadLikedMusic,
     loadUserPlaylists,
     loadPlaylistTracks,
-    playTrackList,
     togglePlay,
     nextTrack,
     prevTrack,

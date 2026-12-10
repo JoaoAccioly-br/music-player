@@ -12,7 +12,10 @@
 
 ## 📥 Download e Instalação (Linux, Windows e macOS)
 
-Os instaladores prontos são compilados diretamente a partir do código-fonte público pelo GitHub Actions e publicados na aba **[Releases](https://github.com/JoaoAccioly-br/music-player/releases)**:
+Os instaladores prontos são compilados diretamente a partir do código-fonte público pelo GitHub Actions e publicados na aba **[Releases](https://github.com/JoaoAccioly-br/music-player/releases)** em **duas edições** para Linux, Windows e macOS:
+
+- **`-with-ytdlp` (Completo / Offline-Ready):** já inclui o binário oficial do `yt-dlp` empacotado no instalador (com integridade verificada via SHA-256 durante o build). Ideal para máquinas/redes que bloqueiam downloads do GitHub ou para uso imediato sem downloads extras.
+- **`-lite` (Leve / Sem `yt-dlp` embutido):** instalador mais leve. Utiliza o `yt-dlp` já instalado no `PATH` do sistema ou baixa automaticamente a versão oficial do GitHub na primeira execução.
 
 | Sistema | Formatos disponíveis | Como instalar / executar |
 | :--- | :--- | :--- |
@@ -64,19 +67,27 @@ Enquanto você ouve a música atual, o backend em Rust já prepara silenciosamen
 ### 3. 🚀 Modo Zero-WebView em Segundo Plano (*Zero-WebView Background Mode*)
 Ao clicar no botão `X` para fechar a janela, o aplicativo **não interrompe a música** e **não apenas oculta a janela**: o Rust permite que o processo WebView seja **100% destruído** pelo sistema operacional, liberando toda a memória da interface gráfica.
 - O motor de áudio nativo em Rust continua tocando via **ALSA / PipeWire / PulseAudio** (Linux), **WASAPI** (Windows) ou **CoreAudio** (macOS) sem qualquer interrupção.
-- Você controla a reprodução pela **Bandeja do Sistema (System Tray)** (e no macOS o ícone do Dock é ocultado em modo acessório, reaparecendo ao reabrir a janela). Ao reabrir, o Vue 3 se reidrata instantaneamente a partir do estado mantido no Rust.
+- Você controla a reprodução pela **Bandeja do Sistema (System Tray)** expandida — com **Play/Pause, Próxima, Anterior, Curtir (*Like*), Mudo (*Mute*), Repetição (*Repeat*), Shuffle e Rádio** (no macOS o ícone do Dock é ocultado em modo acessório, reaparecendo ao reabrir a janela). Ao reabrir, o Vue 3 se reidrata instantaneamente a partir do estado mantido no Rust.
+- **Sleep Timer & Scrobbler Zero-WebView:** tanto o **Sleep Timer** (temporizador para pausar automaticamente após o tempo escolhido) quanto o **scrobbler de histórico de reprodução** rodam diretamente dentro do ticker nativo em Rust (`start_progress_ticker`), continuando 100% operacionais mesmo com a janela destruída.
 
-### 4. 🎨 Interface Unificada com Tema Claro/Escuro, Letras Sincronizadas e Tela Cheia
-Interface moderna, limpa e responsiva com suporte nativo a **Tema Claro** e **Tema Escuro** (alternável pelo botão de Sol/Lua no topo) e paleta em gradientes pastel suaves:
-- **Navegação Superior Unificada:** Header horizontal com pílula central (`Início`, `Explorar`, `Biblioteca`, `Curtidas`), barra de busca com filtros (`Tudo`, `Músicas`, `Vídeos`, `Álbuns`, `Artistas`, `Playlists`), alternador de tema, modo de economia de imagens e perfil da conta.
-- **Player Flutuante em Pílula & Modo Tela Cheia (*Tocando Agora*):** Barra inferior flutuante com controles completos, progresso integrado, atalhos para **Fila (`A seguir`)**, **Letra**, **Relacionados** e modo expandido em **Tela Cheia**.
+### 4. 🎨 Interface Unificada, Responsiva, Bilíngue (`EN / PT`) e Letras Sincronizadas
+Interface moderna, fluida e responsiva (grades adaptáveis e modo **Tela Cheia / *Now Playing*** fluido) com suporte nativo a **Tema Claro / Escuro**, seletor de idioma **Inglês / Português (`EN / PT`, padrão em Inglês)** em [`src/i18n.ts`](src/i18n.ts) e paleta em gradientes pastel suaves:
+- **Navegação Superior Unificada:** Header horizontal com pílula central (`Home`, `Explore`, `Library`, `Liked`, `Stats`), barra de busca com filtros (`All`, `Songs`, `Videos`, `Albums`, `Artists`, `Playlists`), alternador de tema, alternador de idioma (`EN / PT`), modo de economia de imagens e perfil da conta.
+- **Player Flutuante em Pílula, Tela Cheia e Reordenação de Fila:** Barra inferior flutuante com controles completos, Sleep Timer, progresso integrado, reordenação direta na **Fila (`Up Next`)**, **Letra**, **Relacionados** e modo expandido em **Tela Cheia**.
+- **Menu de Contexto de Faixas (`...` e Clique Direito) & Toasts:** Disponível em cards, linhas, fila e player com *Play now*, *Play next*, *Add to queue*, *Start song radio*, *Like*, *Add to playlist* (**playlists locais offline** em `local_playlists.json` + **playlists sincronizadas do YouTube Music** via `PlaylistModal.vue`), *Search artist* e *Copy link*, apoiado por notificações toast não-bloqueantes (`ToastContainer.vue`).
+- **Atalhos de Teclado Globais:** `Space` (Play/Pause), `←/→` (retroceder/avançar ou navegar), `↑/↓` (volume), `M` (mudo), `/` (focar busca) e `Esc` (fechar modais/menus/tela cheia).
 - **Letras Sincronizadas (LRCLIB + Fallback Innertube):** Prioriza letras com timestamps reais `.lrc` via API do **LRCLIB** (com suporte a `[offset:ms]`, múltiplas tags por linha e limpeza de sufixos como `(Official Video)`), acompanha o ritmo com **auto-scroll centralizado** e permite clicar em qualquer verso para pular para o segundo exato. Caso não haja letra sincronizada, faz fallback automático para o YouTube Music Innertube (`MPLYt...`) ou texto simples estimado.
 
-### 5. 📻 Rádio Infinita (`/youtubei/v1/next`) e Telemetria Real do Hardware
-- **Rádio Contínua:** Quando a fila chega ao fim, o backend consulta automaticamente `/youtubei/v1/next` na API Innertube do YouTube Music para continuar tocando músicas parecidas sem interrupção.
+### 5. 📻 Smart Radio (`RDAMVM`), Relacionados Reais (`MPTRt`) e Telemetria do Hardware
+- **Smart Radio Auto-Queue (`RDAMVM<videoId>`):** Ao clicar em qualquer faixa avulsa em *Home*, *Explore* ou *Search*, o backend inicia automaticamente a rádio da faixa via playlist `RDAMVM<videoId>` em `/youtubei/v1/next` para preencher a fila com faixas reais relacionadas.
+- **Relacionados 100% Reais da Innertube (`MPTRt` + `RDAMVM`):** A aba **Relacionados** consulta os endpoints reais da Innertube (`MPTRt` com fallback `RDAMVM`) — com **zero faixas mockadas/hardcoded** em fila, rádio ou relacionados.
 - **Telemetria Atômica (`AudioTelemetry`):** A thread de áudio atualiza em tempo real a posição exata de hardware (`sink.get_pos()`) e o estado do buffer diretamente via tipos atômicos (`AtomicU64` / `AtomicBool`), garantindo sincronia precisa de tempo (tick de 250ms) e avanço de faixa.
 
-### 6. 🖼️ Modo Economia de RAM (Capas On/Off)
+### 6. 📊 Histórico de Reprodução & Estatísticas (*Stats / "Most Listened"*)
+- **Aba Stats (`StatsView.vue`):** Acompanhe seu histórico por período (**Today**, **Weekly 7d**, **Monthly 30d** e **All Time**) com **Top Tracks**, **Top Artists** e **Recently Played** (que também alimenta automaticamente a seção *Listen Again* na Home).
+- **Scrobbler Zero-WebView em Rust (`src-tauri/src/history.rs`):** Registra reproduções em `<app_data_dir>/listening_history.jsonl` (com permissão `0600` em Unix e compactação segura), consumindo **0 KB de RAM residente** quando a janela está fechada e funcionando totalmente em segundo plano.
+
+### 7. 🖼️ Modo Economia de RAM (Capas On/Off)
 Deseja manter a janela aberta consumindo o mínimo absoluto de memória? Ative o botão de economia de imagens no topo para substituir todas as capas `<img>` por gradientes CSS vetoriais leves sem decodificação de texturas de imagem na WebView.
 
 ---
@@ -89,14 +100,19 @@ O aplicativo foi estruturado para reduzir a superfície de ataque em ambiente de
   - **Linux:** `~/.local/share/com.ytmusic.rust/` (ou `$XDG_DATA_HOME/com.ytmusic.rust/`)
   - **Windows:** `%LOCALAPPDATA%\com.ytmusic.rust\`
   - **macOS:** `~/Library/Application Support/com.ytmusic.rust/`
-  - No Linux e macOS, o diretório é criado com permissão `0700` e os arquivos sensíveis (`auth.json`, `player_session.json` e cookies temporários) são gravados atomicamente já no modo `0600` (acessíveis apenas pelo próprio usuário).
+  - No Linux e macOS, o diretório é criado com permissão `0700` e os arquivos locais (`auth.json`, `player_session.json`, `listening_history.jsonl`, `local_playlists.json` e cookies temporários) são gravados atomicamente já no modo `0600` (acessíveis apenas pelo próprio usuário).
 - **Sobre cookies da conta Google (`auth.json`):**
   - Ao fazer login para acessar playlists e curtidas da sua conta, os cookies ficam salvos **apenas no seu computador** (nunca são enviados para terceiros além das requisições oficiais ao YouTube Music via `SAPISIDHASH`).
   - **Atenção:** atualmente `auth.json` é gravado em texto plano dentro da pasta de dados do usuário; nunca compartilhe esse arquivo.
   - A janela temporária de login (`google-login`) bloqueia navegação para fora da allowlist oficial (`accounts.google.com`, `*.google.com`, `music.youtube.com`, `*.youtube.com`).
-- **Download e execução isolada do `yt-dlp`:**
-  - Na primeira execução, se o binário não existir localmente, o app baixa a versão oficial do [`yt-dlp/yt-dlp`](https://github.com/yt-dlp/yt-dlp/releases) diretamente via HTTPS (seguindo redirecionamentos apenas para domínios oficiais do GitHub) e executa sempre com `--no-config` e `--no-exec`, validando o `video_id` antes da chamada.
-  - *Nota no Windows:* alguns antivírus podem analisar na primeira vez o download automático do `yt-dlp.exe` para `%LOCALAPPDATA%\com.ytmusic.rust\bin\`.
+- **Resolução e execução isolada do `yt-dlp` (prioridade em 4 níveis):**
+  - Ao reproduzir áudio, o backend resolve o executável do `yt-dlp` seguindo estritamente esta ordem de prioridade:
+    1. **Binário embutido (`<resource_dir>/bin/yt-dlp`):** presente na edição **`-with-ytdlp`** (verificado via SHA-256 no build).
+    2. **Pasta local de dados do app (`<app_data_dir>/bin/yt-dlp`):** cópia isolada mantida pelo próprio aplicativo.
+    3. **`yt-dlp` no `PATH` do sistema:** aproveita instalações existentes via `apt`, `brew`, `winget`, etc.
+    4. **Download automático via HTTPS + verificação `SHA2-256SUMS` do GitHub:** executado apenas se nenhum dos anteriores existir, baixando a release oficial do [`yt-dlp/yt-dlp`](https://github.com/yt-dlp/yt-dlp/releases) (seguindo redirecionamentos apenas para domínios oficiais do GitHub) e validando o checksum antes de salvar em `<app_data_dir>/bin/`.
+  - Em todos os casos, o binário é executado sempre com `--no-config` e `--no-exec`, validando o `video_id` antes da chamada.
+  - *Nota no Windows:* alguns antivírus podem analisar na primeira vez o download automático do `yt-dlp.exe` para `%LOCALAPPDATA%\com.ytmusic.rust\bin\` (na edição `-lite`).
 - **Permissões mínimas no Tauri v2 e CSP:**
   - [`src-tauri/capabilities/default.json`](src-tauri/capabilities/default.json) expõe apenas `core:default`, `core:event:default` e `core:window:default` para a janela principal (sem APIs genéricas de filesystem/shell abertas ao JS).
   - [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) aplica *Content Security Policy* (`script-src 'self'`, `connect-src` restrito a YouTube e LRCLIB) e valida URLs de stream/thumbnails (`https://`).
@@ -140,12 +156,12 @@ O aplicativo foi estruturado para reduzir a superfície de ataque em ambiente de
 │         │                                  │                       │         │
 │         ▼                                  ▼                       ▼         │
 │  ┌──────────────────────┐     ┌─────────────────────────┐   ┌─────────────┐  │
-│  │    innertube.rs      │     │        audio.rs         │   │ auth.rs &   │  │
-│  │ • Home / Explore     │     │ • ProgressiveAudioBuffer│   │persistence  │  │
-│  │ • Busca c/ Filtros   │     │   (Início com 256 KB)   │   │ • SAPISID   │  │
-│  │ • Rádio (/v1/next)   │     │ • Parser MP4 sidx       │   │   SHA-1     │  │
-│  │ • Letras (LRCLIB     │     │ • Thread: ytm-native-   │   │ • Sessão e  │  │
-│  │   + Innertube)       │     │   audio + AudioTelemetry│   │   Cookies   │  │
+│  │    innertube.rs      │     │        audio.rs         │   │ auth.rs,    │  │
+│  │ • Home / Explore     │     │ • ProgressiveAudioBuffer│   │ history.rs &│  │
+│  │ • Busca c/ Filtros   │     │   (Início com 256 KB)   │   │ persistence │  │
+│  │ • Smart Radio RDAMVM │     │ • Parser MP4 sidx       │   │ • SAPISID   │  │
+│  │ • Relacionados MPTRt │     │ • Thread: ytm-native-   │   │ • Scrobbler │  │
+│  │ • Letras (LRCLIB+YT) │     │   audio + AudioTelemetry│   │ • Playlists │  │
 │  └──────────────────────┘     └────────────┬────────────┘   └─────────────┘  │
 └────────────────────────────────────────────┼─────────────────────────────────┘
                                              ▼
@@ -166,20 +182,29 @@ music-player/
 │   └── release.yml             # Build multiplataforma e publicação no GitHub Releases (tags v*)
 ├── index.html                  # Ponto de entrada HTML da WebView
 ├── package.json                # Scripts e dependências do frontend (Vue 3, Pinia, Tailwind, Tauri API)
+├── scripts/                    # 📦 Scripts de empacotamento e testes das variantes de release
+│   ├── download-yt-dlp.mjs        # Baixa e valida via SHA2-256SUMS o yt-dlp para builds -with-ytdlp
+│   ├── collect-release-assets.mjs # Padroniza e agrupa artefatos de release (-with-ytdlp / -lite)
+│   └── release-scripts.test.mjs   # Testes automatizados (node --test) dos scripts de release
 ├── tailwind.config.js          # Configuração de cores e suporte a Tema Claro/Escuro (darkMode: 'class')
 ├── vite.config.ts              # Configuração do bundler Vite para integração com Tauri v2
 │
 ├── src/                        # 🎨 FRONTEND (Interface Leve e Descartável em Vue 3 + TypeScript)
 │   ├── main.ts                 # Inicialização do Vue 3 e Pinia
+│   ├── i18n.ts                 # Dicionário e helper reativo bilíngue (EN padrão / PT)
 │   ├── style.css               # Variáveis de tema (Claro/Escuro), gradientes pastel e estilos globais
-│   ├── App.vue                 # Views principais (Início, Explorar, Busca, Biblioteca, Curtidas, Letra e Tela Cheia)
+│   ├── App.vue                 # Views principais (Home, Explore, Search, Library, Liked, Stats, Fullscreen) e atalhos
 │   ├── stores/
-│   │   └── player.ts           # Store Pinia: sincronização IPC com o Rust, temas, filtros e letras LRC
+│   │   └── player.ts           # Store Pinia: sincronização IPC, temas, idioma, filtros, fila, stats, playlists e toasts
 │   └── components/
-│       ├── HeaderBar.vue       # Navegação unificada em pílula, busca, toggle de tema (Sol/Lua) e RAM
-│       ├── TrackCard.vue       # Cards quadrados pastel e linhas de faixa com lazy-loading
-│       ├── PlayerBar.vue       # Player flutuante em pílula escura com controles, letra, rádio e fila
-│       ├── QueueDrawer.vue     # Painel lateral com 3 abas ("A seguir", "Letra" e "Relacionados")
+│       ├── HeaderBar.vue       # Navegação unificada em pílula, busca, toggle de tema, idioma (EN/PT) e RAM
+│       ├── TrackCard.vue       # Cards quadrados pastel e linhas de faixa com lazy-loading e menu de contexto
+│       ├── TrackContextMenu.vue# Menu contextual (... e clique direito) para faixas, fila e player
+│       ├── ToastContainer.vue  # Notificações toast não-bloqueantes para feedback de ações
+│       ├── StatsView.vue       # Aba Stats ("Most Listened"): Today/7d/30d/All Time, Top Tracks, Top Artists e Recentes
+│       ├── PlaylistModal.vue   # Modal "Add to playlist" (playlists locais offline + playlists sincronizadas do YT Music)
+│       ├── PlayerBar.vue       # Player flutuante em pílula com controles, Sleep Timer, letra, rádio e fila
+│       ├── QueueDrawer.vue     # Painel lateral com 3 abas ("Up Next" com reordenação, "Lyrics" e "Related")
 │       └── AuthModal.vue       # Modal de autenticação Google (WebView efêmera + Fallback Manual)
 │
 └── src-tauri/                  # ⚙️ BACKEND NATIVO (Motor Sempre Ativo em Rust)
@@ -189,11 +214,13 @@ music-player/
     │   └── default.json        # Permissões mínimas da janela principal no Tauri v2
     ├── Cargo.toml              # Dependências Rust e perfis otimizados (lto = "thin", strip = true)
     ├── tauri.conf.json         # Configurações da janela, CSP seguro e empacotamento multiplataforma
+    ├── tauri.bundled.conf.json # Override Tauri para empacotar o yt-dlp em bundle.resources (-with-ytdlp)
     ├── src/
     │   ├── main.rs             # Ponto de entrada do binário desktop
-    │   ├── lib.rs              # Estado global (AppContainer), Prefetch RAM, comandos IPC e System Tray
+    │   ├── lib.rs              # Estado global (AppContainer), Prefetch RAM, Sleep Timer, scrobbler IPC e System Tray
     │   ├── audio.rs            # Streaming progressivo em chunks (256 KB), telemetria atômica e yt-dlp
-    │   ├── innertube.rs        # Cliente da API YouTube Music (WEB_REMIX), filtros de busca e Letras LRC
+    │   ├── innertube.rs        # Cliente API YouTube Music (WEB_REMIX), Smart Radio (RDAMVM), Related (MPTRt) e Letras LRC
+    │   ├── history.rs          # Scrobbler Zero-WebView (listening_history.jsonl), agregação de Stats e playlists locais (0600)
     │   ├── auth.rs             # Gerador SHA-1 SAPISIDHASH, allowlist do login WebView e armazenamento 0600
     │   └── persistence.rs      # Resolução de pastas por SO e persistência de sessão em disco (0600)
     ├── tests/
@@ -254,11 +281,14 @@ npm run tauri dev
 
 ### 4. Executar Testes Automatizados e Verificação de Build
 
-O backend possui **testes unitários** (`#[cfg(test)]` nos módulos) e **testes de integração offline** ([`src-tauri/tests/integration_tests.rs`](src-tauri/tests/integration_tests.rs)) cobrindo parsing LRC, extração Innertube com fixtures offline, streaming/seek no `ProgressiveAudioBuffer`, allowlist/cookies em `auth.rs` e persistência em disco:
+O projeto possui **testes unitários** (`#[cfg(test)]` nos módulos Rust), **testes de integração offline** ([`src-tauri/tests/integration_tests.rs`](src-tauri/tests/integration_tests.rs)) cobrindo parsing LRC, extração Innertube com fixtures offline, streaming/seek no `ProgressiveAudioBuffer`, allowlist/cookies em `auth.rs` e persistência em disco, além de **testes dos scripts de release** ([`scripts/release-scripts.test.mjs`](scripts/release-scripts.test.mjs)):
 
 ```bash
 # Testes unitários e de integração offline em Rust
 cargo test --manifest-path src-tauri/Cargo.toml
+
+# Testes dos scripts de download e empacotamento de release (Node.js)
+npm test
 
 # Typecheck + build de produção do frontend
 npm run build
@@ -271,9 +301,13 @@ npm run build
 
 ### 5. Gerar Build Local ou Publicar Release via GitHub Actions
 
-- **Build local:**
+- **Build local — Variante Lite (`-lite`, sem `yt-dlp` embutido):**
   ```bash
   npm run tauri build
+  ```
+- **Build local — Variante com `yt-dlp` embutido (`-with-ytdlp`):**
+  ```bash
+  npm run download:yt-dlp && npm run tauri:build:bundled
   ```
 - **Release pública automática (Linux, Windows e macOS via GitHub Actions):**
   1. Atualize a versão em [`package.json`](package.json), [`src-tauri/Cargo.toml`](src-tauri/Cargo.toml) e [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json).

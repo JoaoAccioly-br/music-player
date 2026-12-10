@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Heart, Loader2, MoreHorizontal, Pause, Play } from 'lucide-vue-next'
+import { Heart, Loader2, MoreHorizontal, Pause, Play, X } from 'lucide-vue-next'
+import { useI18n } from '../i18n'
 import { getPastelGradient, usePlayerStore, type TrackItem } from '../stores/player'
 
 const props = withDefaults(
@@ -9,18 +10,22 @@ const props = withDefaults(
     mode?: 'card' | 'row'
     index?: number
     showAlbum?: boolean
+    removable?: boolean
   }>(),
   {
     mode: 'card',
     showAlbum: false,
+    removable: false,
   }
 )
 
 const emit = defineEmits<{
   (e: 'play'): void
+  (e: 'remove'): void
 }>()
 
 const player = usePlayerStore()
+const { t } = useI18n()
 const imageFailed = ref(false)
 
 watch(
@@ -30,7 +35,7 @@ watch(
   }
 )
 
-const isCurrentTrack = computed(() => player.videoId === props.track.video_id)
+const isCurrentTrack = computed(() => Boolean(player.videoId) && player.videoId === props.track.video_id)
 const isLiked = computed(() => player.isTrackLiked(props.track.video_id))
 
 const gradientClass = computed(() =>
@@ -40,13 +45,20 @@ const gradientClass = computed(() =>
 const showThumbnail = computed(
   () => Boolean(props.track.thumbnail_url) && !player.lowRamNoImages && !imageFailed.value
 )
+
+const formattedDuration = computed(() => props.track.duration_text?.trim() || '')
+
+function handleOpenMenu(event: MouseEvent) {
+  player.openContextMenu(props.track, event.clientX, event.clientY)
+}
 </script>
 
 <template>
-  <!-- SQUARE CARD LAYOUT (Home "Ouvir de novo", Explore "Novos lançamentos", etc.) -->
+  <!-- SQUARE CARD LAYOUT (Home, Explore, etc.) -->
   <div
     v-if="mode === 'card'"
     @click="emit('play')"
+    @contextmenu.prevent="handleOpenMenu($event)"
     class="group cursor-pointer select-none flex flex-col"
   >
     <div
@@ -68,11 +80,42 @@ const showThumbnail = computed(
         class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
       />
 
-      <!-- Subtle bottom-right circular play button matching the mockup -->
+      <!-- Top-Right Hover Actions: Like + More Context Menu -->
+      <div
+        class="absolute top-2 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-200"
+      >
+        <button
+          type="button"
+          @click.stop="player.toggleLikeTrack(track)"
+          :title="isLiked ? t('menu.removeFromLiked') : t('menu.like')"
+          :aria-label="isLiked ? t('menu.removeFromLiked') : t('menu.like')"
+          :class="[
+            'w-7 h-7 rounded-full flex items-center justify-center backdrop-blur-md shadow-sm transition-all',
+            isLiked
+              ? 'bg-[#EC4899]/90 text-white hover:bg-[#DB2777]'
+              : 'bg-black/55 text-white/90 hover:bg-black/75 hover:text-[#F472B6]',
+          ]"
+        >
+          <Heart :class="['w-3.5 h-3.5', isLiked ? 'fill-current' : '']" />
+        </button>
+
+        <button
+          type="button"
+          @click.stop="handleOpenMenu($event)"
+          :title="t('menu.moreOptions')"
+          :aria-label="t('menu.moreOptions')"
+          class="w-7 h-7 rounded-full bg-black/55 hover:bg-black/75 text-white/90 hover:text-white backdrop-blur-md flex items-center justify-center shadow-sm transition-all"
+        >
+          <MoreHorizontal class="w-3.5 h-3.5" />
+        </button>
+      </div>
+
+      <!-- Subtle bottom-right circular play button -->
       <button
         type="button"
         @click.stop="emit('play')"
-        :title="isCurrentTrack && player.isPlaying ? 'Pausar' : `Tocar ${track.title}`"
+        :title="isCurrentTrack && player.isPlaying ? t('player.pause') : t('player.play')"
+        :aria-label="isCurrentTrack && player.isPlaying ? t('player.pause') : t('player.play')"
         :class="[
           'absolute bottom-2.5 right-2.5 w-8 h-8 rounded-full flex items-center justify-center shadow-md transition-all duration-200',
           isCurrentTrack
@@ -98,7 +141,7 @@ const showThumbnail = computed(
       {{ track.title }}
     </h3>
     <p class="text-[11px] text-[#6E6885] dark:text-[#9B94B2] truncate mt-0.5">
-      {{ track.artist }}
+      {{ track.artist || t('common.unknownArtist') }}
     </p>
   </div>
 
@@ -106,6 +149,7 @@ const showThumbnail = computed(
   <div
     v-else
     @click="emit('play')"
+    @contextmenu.prevent="handleOpenMenu($event)"
     :class="[
       'group flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-2xl cursor-pointer transition-all',
       isCurrentTrack
@@ -161,7 +205,7 @@ const showThumbnail = computed(
           {{ track.title }}
         </p>
         <p class="text-[11px] text-[#6E6885] dark:text-[#9B94B2] truncate">
-          {{ track.artist }}
+          {{ track.artist || t('common.unknownArtist') }}
         </p>
       </div>
     </div>
@@ -171,33 +215,49 @@ const showThumbnail = computed(
       v-if="showAlbum"
       class="hidden md:block w-1/4 min-w-0 text-xs text-[#6E6885] dark:text-[#9B94B2] truncate px-2"
     >
-      {{ track.album || 'Single' }}
+      {{ track.album || t('common.single') }}
     </div>
 
-    <!-- Right Actions: Heart, Duration, Add to Queue / More -->
-    <div class="flex items-center gap-3 shrink-0">
+    <!-- Right Actions: Heart, Duration (only when present), Optional Remove, Context Menu -->
+    <div class="flex items-center gap-2 sm:gap-2.5 shrink-0">
       <button
         type="button"
         @click.stop="player.toggleLikeTrack(track)"
-        :title="isLiked ? 'Remover das curtidas' : 'Adicionar às curtidas'"
+        :title="isLiked ? t('menu.removeFromLiked') : t('menu.like')"
+        :aria-label="isLiked ? t('menu.removeFromLiked') : t('menu.like')"
         :class="[
           'p-1.5 rounded-full transition-colors',
           isLiked
             ? 'text-[#EC4899] hover:text-[#DB2777]'
-            : 'text-[#9B94B2] opacity-0 group-hover:opacity-100 hover:text-[#EC4899]',
+            : 'text-[#9B94B2] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-[#EC4899]',
         ]"
       >
         <Heart :class="['w-3.5 h-3.5', isLiked ? 'fill-current' : '']" />
       </button>
 
-      <span class="text-xs text-[#6E6885] dark:text-[#9B94B2] tabular-nums w-9 text-right">
-        {{ track.duration_text || '3:30' }}
+      <span
+        v-if="formattedDuration"
+        class="text-xs text-[#6E6885] dark:text-[#9B94B2] tabular-nums w-9 text-right"
+      >
+        {{ formattedDuration }}
       </span>
 
       <button
+        v-if="removable"
         type="button"
-        @click.stop="player.addToQueue(track)"
-        title="Adicionar à fila A seguir"
+        @click.stop="emit('remove')"
+        :title="t('library.removeFromPlaylist')"
+        :aria-label="t('library.removeFromPlaylist')"
+        class="p-1.5 rounded-full text-[#6E6885] dark:text-[#9B94B2] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-rose-500 hover:bg-rose-500/10 transition-colors"
+      >
+        <X class="w-3.5 h-3.5" />
+      </button>
+
+      <button
+        type="button"
+        @click.stop="handleOpenMenu($event)"
+        :title="t('menu.moreOptions')"
+        :aria-label="t('menu.moreOptions')"
         class="p-1.5 rounded-full text-[#6E6885] dark:text-[#9B94B2] hover:text-[#1A162B] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
       >
         <MoreHorizontal class="w-4 h-4" />

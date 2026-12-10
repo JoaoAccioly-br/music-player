@@ -12,6 +12,10 @@ pub const MAX_PERSISTED_QUEUE: usize = 300;
 static PERSIST_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static PERSIST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn default_language() -> String {
+    "en".to_string()
+}
+
 /// Lightweight player session persisted to `<app_data_dir>/player_session.json`
 /// with strict `0600` file permissions on Unix.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +25,8 @@ pub struct PersistedSession {
     pub autoplay_radio: bool,
     pub low_ram_no_images: bool,
     pub theme: String,
+    #[serde(default = "default_language")]
+    pub language: String,
     pub queue: Vec<TrackItem>,
     pub queue_index: usize,
     #[serde(default)]
@@ -35,6 +41,7 @@ impl Default for PersistedSession {
             autoplay_radio: true,
             low_ram_no_images: false,
             theme: "dark".to_string(),
+            language: "en".to_string(),
             queue: Vec::new(),
             queue_index: 0,
             liked_tracks: Vec::new(),
@@ -129,6 +136,10 @@ pub fn normalize_persisted_session(mut session: PersistedSession) -> PersistedSe
     session.theme = match session.theme.trim().to_lowercase().as_str() {
         "light" => "light".to_string(),
         _ => "dark".to_string(),
+    };
+    session.language = match session.language.trim().to_lowercase().as_str() {
+        "pt" => "pt".to_string(),
+        _ => "en".to_string(),
     };
     if !session.queue.is_empty() && session.queue_index >= session.queue.len() {
         session.queue_index = 0;
@@ -293,6 +304,7 @@ mod tests {
         assert!(def.autoplay_radio);
         assert!(!def.low_ram_no_images);
         assert_eq!(def.theme, "dark");
+        assert_eq!(def.language, "en");
         assert!(def.queue.is_empty());
         assert_eq!(def.queue_index, 0);
         assert!(def.liked_tracks.is_empty());
@@ -324,26 +336,32 @@ mod tests {
         let s1 = normalize_persisted_session(PersistedSession {
             repeat_mode: "  ALL ".to_string(),
             theme: " LiGhT  ".to_string(),
+            language: "PT ".to_string(),
             ..Default::default()
         });
         assert_eq!(s1.repeat_mode, "all");
         assert_eq!(s1.theme, "light");
+        assert_eq!(s1.language, "pt");
 
         let s2 = normalize_persisted_session(PersistedSession {
             repeat_mode: "One".to_string(),
             theme: "DARK".to_string(),
+            language: " EN ".to_string(),
             ..Default::default()
         });
         assert_eq!(s2.repeat_mode, "one");
         assert_eq!(s2.theme, "dark");
+        assert_eq!(s2.language, "en");
 
         let s3 = normalize_persisted_session(PersistedSession {
             repeat_mode: "shuffle_forever".to_string(),
             theme: "solarized".to_string(),
+            language: "es".to_string(),
             ..Default::default()
         });
         assert_eq!(s3.repeat_mode, "off");
         assert_eq!(s3.theme, "dark");
+        assert_eq!(s3.language, "en");
     }
 
     #[test]
@@ -412,6 +430,8 @@ mod tests {
         let normalized = normalize_persisted_session(parsed);
         assert!(normalized.liked_tracks.is_empty());
         assert_eq!(normalized.repeat_mode, "one");
+        assert_eq!(normalized.theme, "light");
+        assert_eq!(normalized.language, "en");
 
         let dup_session = normalize_persisted_session(PersistedSession {
             liked_tracks: vec![

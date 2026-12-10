@@ -7,8 +7,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rodio::{Decoder, Source};
 use youtube_music_rust_lib::audio::{
-    clean_temp_cookie_files, get_temp_cookie_dir, is_valid_stream_url, parse_mp4_sidx_metadata,
-    parse_youtube_video_id, write_temp_netscape_cookies, ProgressiveAudioBuffer,
+    clean_temp_cookie_files, find_yt_dlp_in_path, get_bundled_yt_dlp_candidates,
+    get_temp_cookie_dir, get_yt_dlp_binary_name, is_valid_stream_url, parse_mp4_sidx_metadata,
+    parse_youtube_video_id, resolve_existing_yt_dlp_from, set_bundled_resource_dir,
+    write_temp_netscape_cookies, ProgressiveAudioBuffer, YtDlpSource, MIN_STANDALONE_YT_DLP_BYTES,
     UNKNOWN_PROGRESSIVE_END_SENTINEL,
 };
 use youtube_music_rust_lib::auth::{
@@ -16,12 +18,19 @@ use youtube_music_rust_lib::auth::{
     generate_sapisidhash, get_auth_file_path, is_allowed_login_navigation_url,
     load_session_from_disk, save_session_to_disk, AuthSession, YTM_ORIGIN,
 };
+use youtube_music_rust_lib::history::{
+    append_play_event, clear_play_history, compute_listening_stats, create_local_playlist,
+    delete_local_playlist, load_local_playlists, load_play_history, local_playlist_to_item,
+    remove_track_from_local_playlist, add_track_to_local_playlist, PlayHistoryEntry, StatsPeriod,
+};
 use youtube_music_rust_lib::innertube::{is_valid_identifier, parse_lrc_lyrics, TrackItem};
 use youtube_music_rust_lib::persistence::{
     get_app_data_dir, get_session_file_path, load_persisted_session, normalize_persisted_session,
     save_persisted_session, PersistedSession,
 };
-use youtube_music_rust_lib::{determine_next_video_id, PlayerState, RepeatMode};
+use youtube_music_rust_lib::{
+    determine_next_video_id, insert_track_play_next, reorder_queue_item, PlayerState, RepeatMode,
+};
 
 static HOME_ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -389,6 +398,7 @@ fn test_persistence_session_disk_roundtrip_and_unix_permissions() {
         autoplay_radio: false,
         low_ram_no_images: true,
         theme: " LIGHT ".to_string(),
+        language: " PT ".to_string(),
         queue: vec![
             make_track("MV_3Dpw-BRY", "Nightcall", 258.0),
             make_track("fJ9rUzIMcZQ", "Bohemian Rhapsody", 355.0),
@@ -422,6 +432,7 @@ fn test_persistence_session_disk_roundtrip_and_unix_permissions() {
     assert!(!loaded.autoplay_radio);
     assert!(loaded.low_ram_no_images);
     assert_eq!(loaded.theme, "light");
+    assert_eq!(loaded.language, "pt");
     assert_eq!(loaded.queue.len(), 2);
     assert_eq!(loaded.queue_index, 0);
     assert_eq!(loaded.liked_tracks.len(), 1);
@@ -432,6 +443,22 @@ fn test_persistence_session_disk_roundtrip_and_unix_permissions() {
         normalize_persisted_session(raw_session).repeat_mode,
         loaded.repeat_mode
     );
+
+    // Legacy JSON without `language` field defaults to "en" and preserves "light" theme
+    let legacy_json = r#"{
+        "volume": 0.5,
+        "repeat_mode": "off",
+        "autoplay_radio": true,
+        "low_ram_no_images": false,
+        "theme": "light",
+        "queue": [],
+        "queue_index": 0
+    }"#;
+    fs::write(&session_path, legacy_json).unwrap();
+    let legacy_loaded =
+        load_persisted_session().expect("legacy session without language must load");
+    assert_eq!(legacy_loaded.language, "en");
+    assert_eq!(legacy_loaded.theme, "light");
 
     // Corrupted JSON on disk gracefully returns None
     fs::write(&session_path, "{ not valid json").unwrap();
@@ -619,4 +646,300 @@ fn test_home_isolation_guard_restores_home_even_on_panic() {
     if let Some(dir) = captured_temp_dir {
         assert!(!dir.exists(), "temp HOME dir must be cleaned up on panic");
     }
+}
+
+struct ScopedTempDir {
+    path: PathBuf,
+    #[cfg(unix)]
+    restore_writable_dirs: Vec<PathBuf>,
+}
+
+impl ScopedTempDir {
+    fn new(test_name: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "ytm_rust_integ_ytdlp_{}_{}_{}",
+            test_name,
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&path).expect("should create scoped temp dir");
+        Self {
+            path,
+            #[cfg(unix)]
+            restore_writable_dirs: Vec::new(),
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    #[cfg(unix)]
+    fn restore_writable_on_drop(&mut self, dir: PathBuf) {
+        self.restore_writable_dirs.push(dir);
+    }
+}
+
+impl Drop for ScopedTempDir {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in &self.restore_writable_dirs {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn create_test_binary(path: &std::path::Path, size: u64, executable: bool) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("should create parent dir");
+    }
+    let file = fs::File::create(path).expect("should create test binary");
+    file.set_len(size).expect("should set binary size");
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if executable { 0o755 } else { 0o644 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .expect("should set unix permissions");
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+}
+
+#[test]
+fn test_yt_dlp_dual_variant_resolution_priority_and_fallbacks() {
+    let mut tmp = ScopedTempDir::new("priority");
+    let bin_name = get_yt_dlp_binary_name();
+
+    let res_dir = tmp.path().join("bundled_resources");
+    let bundled_bin = res_dir.join("bin").join(bin_name);
+    let app_data_bin = tmp.path().join("app_data").join("bin").join(bin_name);
+
+    let path_dir_subdir = tmp.path().join("path_1_subdir");
+    let path_dir_nonexec = tmp.path().join("path_2_nonexec");
+    let path_dir_valid = tmp.path().join("path_3_valid");
+    let path_valid_script = path_dir_valid.join(bin_name);
+
+    // Populate PATH directories: dir collision, non-executable file, and a 64-byte wrapper script
+    fs::create_dir_all(path_dir_subdir.join(bin_name)).unwrap();
+    create_test_binary(&path_dir_nonexec.join(bin_name), 128, false);
+    create_test_binary(&path_valid_script, 64, true);
+
+    #[cfg(unix)]
+    let path_env =
+        std::env::join_paths([&path_dir_subdir, &path_dir_nonexec, &path_dir_valid]).unwrap();
+    #[cfg(not(unix))]
+    let path_env = std::env::join_paths([&path_dir_subdir, &path_dir_valid]).unwrap();
+
+    // Register bundled resource dir and verify get_bundled_yt_dlp_candidates includes it first
+    set_bundled_resource_dir(res_dir.clone());
+    let candidates = get_bundled_yt_dlp_candidates();
+    assert!(
+        candidates.starts_with(&[
+            res_dir.join("bin").join(bin_name),
+            res_dir.join(bin_name),
+            res_dir.join("resources").join("bin").join(bin_name),
+        ]),
+        "Bundled resource dir candidates must appear first in order: {candidates:?}"
+    );
+
+    // 1. All 3 present -> Bundled takes priority
+    create_test_binary(&bundled_bin, MIN_STANDALONE_YT_DLP_BYTES, true);
+    create_test_binary(&app_data_bin, MIN_STANDALONE_YT_DLP_BYTES + 2048, true);
+
+    let resolved =
+        resolve_existing_yt_dlp_from(&candidates, &app_data_bin, Some(path_env.as_os_str()))
+            .expect("should resolve bundled binary");
+    assert_eq!(resolved, YtDlpSource::Bundled(bundled_bin.clone()));
+    assert_eq!(resolved.path(), bundled_bin.as_path());
+    assert_eq!(resolved.into_path(), bundled_bin);
+
+    // 2. Corrupt/truncated bundled binary (< 1MB) is skipped -> falls through to AppData
+    create_test_binary(&bundled_bin, 1024, true);
+    let resolved_appdata =
+        resolve_existing_yt_dlp_from(&candidates, &app_data_bin, Some(path_env.as_os_str()))
+            .expect("should fall through to app_data");
+    assert_eq!(resolved_appdata, YtDlpSource::AppData(app_data_bin.clone()));
+
+    // 3. Bundled missing and AppData missing -> falls through to 64-byte PATH script
+    //    (skipping the directory and non-executable entries earlier in PATH)
+    fs::remove_file(&bundled_bin).unwrap();
+    fs::remove_file(&app_data_bin).unwrap();
+    assert_eq!(
+        find_yt_dlp_in_path(Some(path_env.as_os_str()), bin_name),
+        Some(path_valid_script.clone())
+    );
+    let resolved_path =
+        resolve_existing_yt_dlp_from(&candidates, &app_data_bin, Some(path_env.as_os_str()))
+            .expect("should fall through to PATH script");
+    assert_eq!(
+        resolved_path,
+        YtDlpSource::SystemPath(path_valid_script.clone())
+    );
+
+    // 4. None present -> None
+    fs::remove_file(&path_valid_script).unwrap();
+    assert_eq!(
+        resolve_existing_yt_dlp_from(&candidates, &app_data_bin, Some(path_env.as_os_str())),
+        None
+    );
+
+    // 5. Unix: non-executable bundled binary in read-only parent directory still resolves executable
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro_dir = tmp.path().join("ro_bundled").join("bin");
+        let ro_bin = ro_dir.join(bin_name);
+        let fallback_appdata = tmp.path().join("ro_appdata").join("bin").join(bin_name);
+        create_test_binary(&ro_bin, MIN_STANDALONE_YT_DLP_BYTES, false);
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        tmp.restore_writable_on_drop(ro_dir);
+
+        let resolved_ro =
+            resolve_existing_yt_dlp_from(&[ro_bin], &fallback_appdata, None)
+                .expect("non-executable bundled binary must become executable");
+        assert!(matches!(resolved_ro, YtDlpSource::Bundled(_)));
+        let mode = fs::metadata(resolved_ro.path()).unwrap().permissions().mode();
+        assert_ne!(
+            mode & 0o111,
+            0,
+            "resolved bundled binary must have executable bit set"
+        );
+    }
+}
+
+#[test]
+fn test_player_state_empty_default_and_queue_manipulation_helpers() {
+    let default_state = PlayerState::default();
+    assert!(default_state.video_id.is_empty());
+    assert!(default_state.current_track_title.is_empty());
+    assert_eq!(default_state.queue_len, 0);
+    assert_eq!(default_state.theme, "dark");
+    assert_eq!(default_state.language, "en");
+    assert_eq!(default_state.sleep_timer_remaining_secs, None);
+    assert_eq!(default_state.format_tray_status(), "⏹ Idle — Choose a song");
+
+    // Queue manipulation: insert_track_play_next + reorder_queue_item
+    let mut queue = vec![
+        make_track("v1", "One", 180.0),
+        make_track("v2", "Two", 200.0),
+        make_track("v3", "Three", 210.0),
+    ];
+    let mut cur = 1; // active = v2
+
+    // Move earlier track v1 to play next -> cur shifts down from 1 to 0
+    assert!(insert_track_play_next(
+        &mut queue,
+        &mut cur,
+        make_track("v1", "One", 180.0)
+    ));
+    assert_eq!(cur, 0);
+    assert_eq!(queue[cur].video_id, "v2");
+    assert_eq!(queue[1].video_id, "v1");
+
+    // Reorder active track from 0 -> 2 -> cur becomes 2 and still points at v2
+    assert!(reorder_queue_item(&mut queue, &mut cur, 0, 2));
+    assert_eq!(cur, 2);
+    assert_eq!(queue[cur].video_id, "v2");
+}
+
+#[test]
+fn test_history_jsonl_stats_windows_and_local_playlists_crud() {
+    let _guard = HomeIsolationGuard::new("history_and_playlists");
+
+    let now: u64 = 1_800_000_000;
+    let day: u64 = 86_400;
+
+    let entry_week = PlayHistoryEntry {
+        played_at_unix: now - 2 * day,
+        video_id: "wk_vid_1".to_string(),
+        title: "Week Hit".to_string(),
+        artist: "Synth Artist".to_string(),
+        album: "Neon".to_string(),
+        thumbnail_url: "https://i.ytimg.com/vi/wk_vid_1/hqdefault.jpg".to_string(),
+        duration_secs: 210.0,
+        listened_secs: 180.0,
+    };
+    let entry_month = PlayHistoryEntry {
+        played_at_unix: now - 15 * day,
+        video_id: "mo_vid_2".to_string(),
+        title: "Month Hit".to_string(),
+        artist: "Retro Band".to_string(),
+        album: "Tape".to_string(),
+        thumbnail_url: "https://i.ytimg.com/vi/mo_vid_2/hqdefault.jpg".to_string(),
+        duration_secs: 240.0,
+        listened_secs: 200.0,
+    };
+    let entry_old = PlayHistoryEntry {
+        played_at_unix: now - 60 * day,
+        video_id: "old_vid_3".to_string(),
+        title: "Old Classic".to_string(),
+        artist: "Classic Artist".to_string(),
+        album: "Vault".to_string(),
+        thumbnail_url: "https://i.ytimg.com/vi/old_vid_3/hqdefault.jpg".to_string(),
+        duration_secs: 300.0,
+        listened_secs: 290.0,
+    };
+
+    append_play_event(&entry_week).expect("append week entry");
+    append_play_event(&entry_month).expect("append month entry");
+    append_play_event(&entry_old).expect("append old entry");
+
+    let loaded = load_play_history();
+    assert_eq!(loaded.len(), 3);
+
+    let week_stats = compute_listening_stats(&loaded, StatsPeriod::Week, now);
+    assert_eq!(week_stats.total_plays, 1);
+    assert_eq!(week_stats.top_tracks[0].track.video_id, "wk_vid_1");
+
+    let month_stats = compute_listening_stats(&loaded, StatsPeriod::Month, now);
+    assert_eq!(month_stats.total_plays, 2);
+    assert_eq!(month_stats.unique_tracks, 2);
+
+    let all_stats = compute_listening_stats(&loaded, StatsPeriod::All, now);
+    assert_eq!(all_stats.total_plays, 3);
+    assert_eq!(all_stats.unique_tracks, 3);
+    assert_eq!(all_stats.unique_artists, 3);
+
+    clear_play_history().expect("clear play history");
+    assert!(load_play_history().is_empty());
+
+    // Local playlists CRUD
+    let created = create_local_playlist("Focus Coding").expect("create local playlist");
+    assert!(created.id.starts_with("LOCAL_"));
+    assert_eq!(created.title, "Focus Coding");
+
+    let t1 = make_track("trk_001", "Deep Work", 240.0);
+    let t2 = make_track("trk_002", "Late Night", 195.0);
+
+    let after_add1 = add_track_to_local_playlist(&created.id, t1.clone()).expect("add t1");
+    assert_eq!(after_add1.tracks.len(), 1);
+    let after_add2 = add_track_to_local_playlist(&created.id, t2.clone()).expect("add t2");
+    assert_eq!(after_add2.tracks.len(), 2);
+
+    let item = local_playlist_to_item(&after_add2);
+    assert_eq!(item.playlist_id, created.id);
+    assert_eq!(item.title, "Focus Coding");
+
+    let after_remove =
+        remove_track_from_local_playlist(&created.id, "trk_001").expect("remove t1");
+    assert_eq!(after_remove.tracks.len(), 1);
+    assert_eq!(after_remove.tracks[0].video_id, "trk_002");
+
+    let loaded_playlists = load_local_playlists();
+    assert_eq!(loaded_playlists.len(), 1);
+    assert_eq!(loaded_playlists[0].tracks.len(), 1);
+
+    let remaining = delete_local_playlist(&created.id).expect("delete playlist");
+    assert!(remaining.is_empty());
+    assert!(load_local_playlists().is_empty());
 }

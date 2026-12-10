@@ -2,6 +2,7 @@ use crate::auth::{generate_sapisidhash, AuthSession, FIREFOX_LINUX_UA, YTM_ORIGI
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -13,6 +14,48 @@ const MAX_INNERTUBE_JSON_BYTES: usize = 5 * 1024 * 1024;
 const MAX_LRCLIB_JSON_BYTES: usize = 1024 * 1024;
 
 static SHARED_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+static INNERTUBE_USE_PT: AtomicBool = AtomicBool::new(false);
+
+/// Updates the active Innertube locale (`"pt"` / `"pt-br"` -> Portuguese/BR, everything else -> English/US).
+pub fn set_innertube_language(language: &str) {
+    let lower = language.trim().to_ascii_lowercase();
+    let use_pt = matches!(lower.as_str(), "pt" | "pt-br" | "pt_br");
+    INNERTUBE_USE_PT.store(use_pt, Ordering::SeqCst);
+}
+
+/// Returns the active Innertube locale code (`"pt"` or `"en"`).
+pub fn current_innertube_language() -> &'static str {
+    if INNERTUBE_USE_PT.load(Ordering::SeqCst) {
+        "pt"
+    } else {
+        "en"
+    }
+}
+
+/// Builds the YouTube Music `WEB_REMIX` Innertube context object for the given language code.
+/// `"pt"` / `"pt-BR"` maps to `hl: "pt", gl: "BR"`; everything else defaults to `hl: "en", gl: "US"`.
+pub fn base_context_for_lang(lang: &str) -> Value {
+    let lower = lang.trim().to_ascii_lowercase();
+    let (hl, gl) = if matches!(lower.as_str(), "pt" | "pt-br" | "pt_br") {
+        ("pt", "BR")
+    } else {
+        ("en", "US")
+    };
+    json!({
+        "client": {
+            "clientName": WEB_REMIX_CLIENT_NAME,
+            "clientVersion": WEB_REMIX_CLIENT_VERSION,
+            "hl": hl,
+            "gl": gl,
+            "platform": "DESKTOP",
+            "osName": "Linux",
+            "osVersion": "x86_64"
+        },
+        "user": {
+            "lockedSafetyMode": false
+        }
+    })
+}
 
 /// Returns a lazily initialized, shared HTTP client with connection pooling and HTTP/2 reuse.
 pub fn get_shared_http_client() -> reqwest::Client {
@@ -134,20 +177,7 @@ impl InnertubeClient {
     }
 
     fn base_context() -> Value {
-        json!({
-            "client": {
-                "clientName": WEB_REMIX_CLIENT_NAME,
-                "clientVersion": WEB_REMIX_CLIENT_VERSION,
-                "hl": "pt",
-                "gl": "BR",
-                "platform": "DESKTOP",
-                "osName": "Linux",
-                "osVersion": "x86_64"
-            },
-            "user": {
-                "lockedSafetyMode": false
-            }
-        })
+        base_context_for_lang(current_innertube_language())
     }
 
     pub async fn post_endpoint(
@@ -203,8 +233,7 @@ impl InnertubeClient {
 }
 
 /// Fetches the YouTube Music Home feed (`FEmusic_home`), returning sections of playable tracks.
-/// Automatically falls back to curated real YouTube Music shelves if unauthenticated
-/// or if Innertube returns empty shelves.
+/// Returns an empty list if unauthenticated, offline, or if Innertube returns empty shelves.
 pub async fn fetch_home(auth: Option<&AuthSession>) -> Result<Vec<HomeSection>, String> {
     let client = InnertubeClient::new()?;
     let payload = json!({
@@ -218,7 +247,7 @@ pub async fn fetch_home(auth: Option<&AuthSession>) -> Result<Vec<HomeSection>, 
         }
     }
 
-    Ok(curated_fallback_home_sections())
+    Ok(Vec::new())
 }
 
 /// Maps a user-facing search filter key to the official YouTube Music `WEB_REMIX` `params` token.
@@ -288,27 +317,7 @@ pub async fn search_music_filtered(
         }
     }
 
-    // 3. Resilient fallback search over curated real YouTube Music catalog if offline/restricted
-    let lower = trimmed.to_lowercase();
-    let mut fallback: Vec<TrackItem> = curated_fallback_home_sections()
-        .into_iter()
-        .flat_map(|s| s.items)
-        .filter(|t| {
-            t.title.to_lowercase().contains(&lower)
-                || t.artist.to_lowercase().contains(&lower)
-                || t.album.to_lowercase().contains(&lower)
-        })
-        .collect();
-
-    if fallback.is_empty() {
-        fallback = curated_fallback_home_sections()
-            .into_iter()
-            .next()
-            .map(|s| s.items)
-            .unwrap_or_default();
-    }
-
-    Ok(fallback)
+    Ok(Vec::new())
 }
 
 /// Fetches the user's "Liked Music" playlist (`browseId: "VLLM"`).
@@ -327,8 +336,7 @@ pub async fn fetch_liked_music(auth: Option<&AuthSession>) -> Result<Vec<TrackIt
         }
     }
 
-    // Provide curated real YouTube Music tracks when unauthenticated so playback works immediately
-    Ok(curated_fallback_liked_tracks())
+    Ok(Vec::new())
 }
 
 /// Sends a Like (`like/like`) or Remove Like (`like/removelike`) mutation to YouTube Music Innertube.
@@ -376,7 +384,118 @@ pub async fn fetch_user_playlists(auth: Option<&AuthSession>) -> Result<Vec<Play
         }
     }
 
-    Ok(curated_fallback_playlists())
+    Ok(Vec::new())
+}
+
+/// Creates a new private YouTube Music playlist for an authenticated user (`playlist/create`).
+pub async fn create_ytm_playlist(
+    title: &str,
+    description: &str,
+    auth: &AuthSession,
+) -> Result<PlaylistItem, String> {
+    if !auth.is_authenticated || auth.sapisid.is_empty() {
+        return Err("Usuário não autenticado para criar playlists.".to_string());
+    }
+
+    let clean_title: String = title.trim().chars().take(150).collect();
+    if clean_title.is_empty() {
+        return Err("O título da playlist não pode estar vazio.".to_string());
+    }
+    let clean_desc: String = description.trim().chars().take(500).collect();
+
+    let client = InnertubeClient::new()?;
+    let payload = json!({
+        "title": clean_title,
+        "description": clean_desc,
+        "privacyStatus": "PRIVATE"
+    });
+
+    let data = client
+        .post_endpoint("playlist/create", payload, Some(auth))
+        .await?;
+
+    let raw_playlist_id = data
+        .get("playlistId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .or_else(|| find_first_string_key(&data, "playlistId"))
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            "Resposta do YouTube Music não retornou o ID da playlist criada.".to_string()
+        })?;
+
+    let normalized_id = if raw_playlist_id.starts_with("VL") {
+        raw_playlist_id
+    } else {
+        format!("VL{raw_playlist_id}")
+    };
+
+    let subtitle = if clean_desc.is_empty() {
+        "Playlist privada • YouTube Music".to_string()
+    } else {
+        clean_desc
+    };
+
+    Ok(PlaylistItem {
+        playlist_id: normalized_id,
+        title: clean_title,
+        subtitle,
+        track_count_text: "0 faixas".to_string(),
+        thumbnail_url: String::new(),
+    })
+}
+
+/// Normalizes a YouTube Music playlist ID for write endpoints (`browse/edit_playlist`),
+/// stripping the leading `"VL"` browse prefix and validating the underlying ID.
+fn normalize_edit_playlist_id(playlist_id: &str) -> Result<String, String> {
+    let trimmed = playlist_id.trim();
+    let raw = trimmed.strip_prefix("VL").unwrap_or(trimmed);
+    if !is_valid_identifier(raw, 64) {
+        return Err("Identificador de playlist inválido.".to_string());
+    }
+    Ok(raw.to_string())
+}
+
+/// Adds a track (`video_id`) to an existing YouTube Music playlist (`browse/edit_playlist`).
+pub async fn add_track_to_ytm_playlist(
+    playlist_id: &str,
+    video_id: &str,
+    auth: &AuthSession,
+) -> Result<(), String> {
+    if !auth.is_authenticated || auth.sapisid.is_empty() {
+        return Err("Usuário não autenticado para editar playlists.".to_string());
+    }
+
+    let raw_pl_id = normalize_edit_playlist_id(playlist_id)?;
+    let trimmed_vid = video_id.trim();
+    if !is_valid_identifier(trimmed_vid, 32) {
+        return Err("Identificador de faixa inválido.".to_string());
+    }
+
+    let client = InnertubeClient::new()?;
+    let payload = json!({
+        "playlistId": raw_pl_id,
+        "actions": [
+            {
+                "action": "ACTION_ADD_VIDEO",
+                "addedVideoId": trimmed_vid
+            }
+        ]
+    });
+
+    let data = client
+        .post_endpoint("browse/edit_playlist", payload, Some(auth))
+        .await?;
+
+    if let Some(status) = data.get("status").and_then(|v| v.as_str()) {
+        if status != "STATUS_SUCCEEDED" {
+            return Err(format!(
+                "YouTube Music recusou a edição da playlist ({status})."
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Fetches tracks inside a specific playlist (`browseId` prefixed with `VL` if needed).
@@ -394,7 +513,7 @@ pub async fn fetch_playlist_tracks(
         .or_else(|| trimmed.strip_prefix("FE"))
         .unwrap_or(trimmed);
     if !is_valid_identifier(bare_id, 64) {
-        return Ok(curated_fallback_liked_tracks());
+        return Ok(Vec::new());
     }
 
     let browse_id = if trimmed.starts_with("VL") || trimmed.starts_with("FE") {
@@ -417,48 +536,167 @@ pub async fn fetch_playlist_tracks(
         }
     }
 
-    Ok(curated_fallback_liked_tracks())
+    Ok(Vec::new())
 }
 
-/// Phase 5: Fetches continuous Radio / Autoplay recommendations (`/youtubei/v1/next`)
-/// based on the currently finishing `video_id`, ensuring uninterrupted music during gaming sessions.
+/// Builds the 3 ordered `/youtubei/v1/next` payloads for YouTube Music Song Radio / Smart Automix.
+fn build_radio_next_payloads(video_id: &str) -> [Value; 3] {
+    [
+        json!({
+            "videoId": video_id,
+            "playlistId": format!("RDAMVM{video_id}"),
+            "params": "wAEB",
+            "isAudioOnly": true,
+            "enablePersistentPlaylistPanel": true
+        }),
+        json!({
+            "videoId": video_id,
+            "playlistId": format!("RDAMVM{video_id}"),
+            "isAudioOnly": true,
+            "enablePersistentPlaylistPanel": true
+        }),
+        json!({
+            "videoId": video_id,
+            "playlistId": format!("RD{video_id}"),
+            "isAudioOnly": true,
+            "enablePersistentPlaylistPanel": true
+        }),
+    ]
+}
+
+fn extract_tracks_excluding(data: &Value, excluded_video_id: &str) -> Vec<TrackItem> {
+    let mut tracks = Vec::new();
+    collect_tracks_recursive(data, &mut tracks);
+    deduplicate_tracks(&mut tracks);
+    tracks.retain(|t| t.video_id != excluded_video_id);
+    tracks
+}
+
+/// Recursively locates the YouTube Music "Related" tab browse ID (`MPTRt...`) inside a `/next` payload.
+fn extract_related_browse_id(node: &Value) -> Option<String> {
+    match node {
+        Value::Object(map) => {
+            if let Some(tab) = map.get("tabRenderer") {
+                let tab_title = tab
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| tab.pointer("/title/runs/0/text").and_then(|v| v.as_str()))
+                    .or_else(|| tab.pointer("/title/simpleText").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+
+                let lower_title = tab_title.to_lowercase();
+                if let Some(bid) = tab
+                    .pointer("/endpoint/browseEndpoint/browseId")
+                    .and_then(|v| v.as_str())
+                {
+                    let trimmed = bid.trim();
+                    if !trimmed.is_empty()
+                        && (trimmed.starts_with("MPTRt")
+                            || lower_title.contains("related")
+                            || lower_title.contains("relacionad"))
+                    {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+
+            if let Some(browse_ep) = map.get("browseEndpoint") {
+                if let Some(bid) = browse_ep.get("browseId").and_then(|v| v.as_str()) {
+                    let trimmed = bid.trim();
+                    if trimmed.starts_with("MPTRt") {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+
+            for val in map.values() {
+                if let Some(found) = extract_related_browse_id(val) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(found) = extract_related_browse_id(item) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Fetches continuous Song Radio / Smart Automix recommendations (`/youtubei/v1/next` with `RDAMVM`)
+/// based on `video_id`. Returns an empty list if YouTube Music yields no tracks or on network error.
 pub async fn fetch_radio_up_next(
     video_id: &str,
     auth: Option<&AuthSession>,
 ) -> Result<Vec<TrackItem>, String> {
     let trimmed_id = video_id.trim();
     if !is_valid_identifier(trimmed_id, 32) {
-        return Ok(curated_fallback_liked_tracks());
+        return Ok(Vec::new());
     }
 
     let client = InnertubeClient::new()?;
-    let payload = json!({
-        "videoId": trimmed_id,
-        "isAudioOnly": true,
-        "enablePersistentPlaylistPanel": true
-    });
-
-    if let Ok(data) = client.post_endpoint("next", payload, auth).await {
-        let mut tracks = Vec::new();
-        collect_tracks_recursive(&data, &mut tracks);
-        deduplicate_tracks(&mut tracks);
-        tracks.retain(|t| t.video_id != trimmed_id);
-        if !tracks.is_empty() {
-            return Ok(tracks);
+    for payload in build_radio_next_payloads(trimmed_id) {
+        if let Ok(data) = client.post_endpoint("next", payload, auth).await {
+            let tracks = extract_tracks_excluding(&data, trimmed_id);
+            if !tracks.is_empty() {
+                return Ok(tracks);
+            }
         }
     }
 
-    // Resilient fallback Radio queue excluding the current track so Autoplay never stops during a game
-    let mut fallback: Vec<TrackItem> = curated_fallback_liked_tracks()
-        .into_iter()
-        .filter(|t| t.video_id != trimmed_id)
-        .collect();
+    Ok(Vec::new())
+}
 
-    if fallback.is_empty() {
-        fallback = curated_fallback_liked_tracks();
+/// Fetches genuine related/similar tracks for `video_id` by inspecting the `/youtubei/v1/next`
+/// `RDAMVM` response for YouTube Music's official Related tab (`MPTRt...`), querying
+/// `/youtubei/v1/browse` when present, and combining/falling back to the `RDAMVM` radio tracks.
+pub async fn fetch_related_tracks(
+    video_id: &str,
+    auth: Option<&AuthSession>,
+) -> Result<Vec<TrackItem>, String> {
+    let trimmed_id = video_id.trim();
+    if !is_valid_identifier(trimmed_id, 32) {
+        return Ok(Vec::new());
     }
 
-    Ok(fallback)
+    let client = InnertubeClient::new()?;
+    let mut related_browse_id: Option<String> = None;
+    let mut radio_tracks: Vec<TrackItem> = Vec::new();
+
+    for payload in build_radio_next_payloads(trimmed_id) {
+        if let Ok(data) = client.post_endpoint("next", payload, auth).await {
+            if related_browse_id.is_none() {
+                related_browse_id = extract_related_browse_id(&data);
+            }
+            if radio_tracks.is_empty() {
+                radio_tracks = extract_tracks_excluding(&data, trimmed_id);
+            }
+            if !radio_tracks.is_empty() {
+                break;
+            }
+        }
+    }
+
+    if let Some(browse_id) = related_browse_id {
+        let browse_payload = json!({
+            "browseId": browse_id
+        });
+        if let Ok(browse_data) = client.post_endpoint("browse", browse_payload, auth).await {
+            let mut combined = Vec::new();
+            collect_tracks_recursive(&browse_data, &mut combined);
+            combined.extend(radio_tracks);
+            deduplicate_tracks(&mut combined);
+            combined.retain(|t| t.video_id != trimmed_id);
+            return Ok(combined);
+        }
+    }
+
+    Ok(radio_tracks)
 }
 
 /// Fetches track lyrics, prioritizing timestamp-synchronized LRC lyrics from LRCLIB
@@ -996,9 +1234,370 @@ fn extract_shelf_title(shelf: &Value) -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunNavKind {
+    Artist,
+    Album,
+    Other,
+}
+
+fn extract_browse_page_type(node: &Value) -> Option<&str> {
+    node.pointer(
+        "/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType",
+    )
+    .and_then(|v| v.as_str())
+}
+
+fn is_non_track_page_type(page_type: &str) -> bool {
+    matches!(
+        page_type,
+        "MUSIC_PAGE_TYPE_ARTIST"
+            | "MUSIC_PAGE_TYPE_ALBUM"
+            | "MUSIC_PAGE_TYPE_PLAYLIST"
+            | "MUSIC_PAGE_TYPE_USER_CHANNEL"
+            | "MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE"
+    )
+}
+
+fn classify_run_nav(run: &Value) -> RunNavKind {
+    if let Some(page_type) = extract_browse_page_type(run) {
+        match page_type {
+            "MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL" => {
+                return RunNavKind::Artist;
+            }
+            "MUSIC_PAGE_TYPE_ALBUM" => {
+                return RunNavKind::Album;
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(browse_id) = run
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(|v| v.as_str())
+    {
+        if browse_id.starts_with("UC") {
+            return RunNavKind::Artist;
+        }
+        if browse_id.starts_with("MPREb") {
+            return RunNavKind::Album;
+        }
+    }
+
+    RunNavKind::Other
+}
+
+fn is_abbreviated_count(lower: &str) -> bool {
+    const SUFFIXES: [&str; 12] = [
+        "mil+", "mi+", "bi+", "mil", "mi", "bi", "k+", "m+", "b+", "k", "m", "b",
+    ];
+    for suffix in SUFFIXES {
+        if let Some(prefix) = lower.strip_suffix(suffix) {
+            let p = prefix.trim();
+            if !p.is_empty()
+                && p.chars().any(|c| c.is_ascii_digit())
+                && p.chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ' '))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `token` is non-artist/non-album metadata (separator, duration, type badge,
+/// release year, or EN/PT play/view/listener/subscriber count) so it is never assigned to `artist` or `album`.
+pub fn is_non_artist_metadata_token(token: &str) -> bool {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    if trimmed.chars().all(|c| {
+        c.is_whitespace() || matches!(c, '•' | '·' | '-' | '–' | '—' | '&' | ',' | '|' | '/')
+    }) {
+        return true;
+    }
+
+    if looks_like_duration(trimmed) {
+        return true;
+    }
+
+    let lower = trimmed.to_lowercase();
+
+    if matches!(
+        lower.as_str(),
+        "song"
+            | "songs"
+            | "video"
+            | "videos"
+            | "música"
+            | "músicas"
+            | "musica"
+            | "musicas"
+            | "vídeo"
+            | "vídeos"
+            | "artist"
+            | "artista"
+            | "album"
+            | "álbum"
+            | "single"
+            | "ep"
+            | "playlist"
+            | "podcast"
+            | "episode"
+            | "episódio"
+            | "episodio"
+            | "station"
+            | "estação"
+            | "estacao"
+            | "radio"
+            | "rádio"
+            | "explicit"
+            | "explícito"
+            | "explicito"
+            | "live"
+            | "ao vivo"
+            | "profile"
+            | "perfil"
+            | "audiobook"
+            | "community playlist"
+            | "playlist da comunidade"
+            | "youtube music"
+            | "youtube music radio"
+            | "unknown artist"
+            | "artista desconhecido"
+            | "rádio automática"
+            | "autoplay radio"
+    ) {
+        return true;
+    }
+
+    // Standalone 4-digit release years (1900..=2100)
+    if trimmed.len() == 4 && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(year) = trimmed.parse::<u16>() {
+            if (1900..=2100).contains(&year) {
+                return true;
+            }
+        }
+    }
+
+    // Standalone abbreviated counts (e.g., "125M", "1,2 mi", "450 mil", "10K+")
+    if is_abbreviated_count(&lower) {
+        return true;
+    }
+
+    // Digit-bearing EN & PT play/view/listener/subscriber/count phrases
+    if lower.chars().any(|c| c.is_ascii_digit()) {
+        for word in lower.split(|c: char| !c.is_alphanumeric()) {
+            if word.is_empty() {
+                continue;
+            }
+            let is_count_keyword = word.starts_with("reproduç")
+                || word.starts_with("reproduc")
+                || word.starts_with("reproduz")
+                || word.starts_with("tocad")
+                || word.starts_with("visualizaç")
+                || word.starts_with("visualizac")
+                || word.starts_with("ouvinte")
+                || word.starts_with("inscrit")
+                || word.starts_with("seguidor")
+                || matches!(
+                    word,
+                    "vez"
+                        | "vezes"
+                        | "faixa"
+                        | "faixas"
+                        | "música"
+                        | "músicas"
+                        | "musica"
+                        | "musicas"
+                        | "vídeo"
+                        | "vídeos"
+                        | "video"
+                        | "videos"
+                        | "episódio"
+                        | "episódios"
+                        | "episodio"
+                        | "episodios"
+                        | "público"
+                        | "publico"
+                        | "play"
+                        | "plays"
+                        | "played"
+                        | "view"
+                        | "views"
+                        | "viewed"
+                        | "listener"
+                        | "listeners"
+                        | "audience"
+                        | "subscriber"
+                        | "subscribers"
+                        | "follower"
+                        | "followers"
+                        | "stream"
+                        | "streams"
+                        | "streamed"
+                        | "times"
+                        | "song"
+                        | "songs"
+                        | "track"
+                        | "tracks"
+                        | "episode"
+                        | "episodes"
+                );
+            if is_count_keyword {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+#[derive(Default)]
+struct RunMetadataAccumulator {
+    verified_artists: Vec<String>,
+    verified_album: Option<String>,
+    fallback_tokens: Vec<String>,
+    duration_text: String,
+}
+
+impl RunMetadataAccumulator {
+    fn ingest_runs(&mut self, runs: &[Value]) {
+        for run in runs {
+            let Some(raw) = run.get("text").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let clean = raw.trim();
+            if clean.is_empty() {
+                continue;
+            }
+
+            if looks_like_duration(clean) {
+                self.duration_text = clean.to_string();
+                continue;
+            }
+
+            match classify_run_nav(run) {
+                RunNavKind::Artist => {
+                    if !is_non_artist_metadata_token(clean)
+                        && !self
+                            .verified_artists
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(clean))
+                    {
+                        self.verified_artists.push(clean.to_string());
+                    }
+                }
+                RunNavKind::Album => {
+                    if !is_non_artist_metadata_token(clean) && self.verified_album.is_none() {
+                        self.verified_album = Some(clean.to_string());
+                    }
+                }
+                RunNavKind::Other => {
+                    if !is_non_artist_metadata_token(clean) {
+                        self.fallback_tokens.push(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve(self, context_artist: Option<&str>) -> (String, String, String) {
+        let mut fallback_iter = self.fallback_tokens.into_iter();
+
+        let artist = if !self.verified_artists.is_empty() {
+            self.verified_artists.join(", ")
+        } else if let Some(first_fb) = fallback_iter.next() {
+            first_fb
+        } else if let Some(ctx) = context_artist
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !is_non_artist_metadata_token(s))
+        {
+            ctx.to_string()
+        } else {
+            "YouTube Music".to_string()
+        };
+
+        let album = if let Some(alb) = self.verified_album {
+            alb
+        } else {
+            fallback_iter
+                .find(|tok| {
+                    tok != &artist
+                        && !self
+                            .verified_artists
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case(tok))
+                })
+                .unwrap_or_default()
+        };
+
+        (artist, album, self.duration_text)
+    }
+}
+
+fn extract_card_shelf_artist(card: &Value) -> Option<&str> {
+    let title = card
+        .pointer("/title/runs/0/text")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())?;
+
+    if is_non_artist_metadata_token(title) {
+        return None;
+    }
+
+    let has_artist_nav = card
+        .pointer("/title/runs/0")
+        .map(classify_run_nav)
+        == Some(RunNavKind::Artist)
+        || card
+            .pointer(
+                "/onTap/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType",
+            )
+            .and_then(|v| v.as_str())
+            .is_some_and(|p| p == "MUSIC_PAGE_TYPE_ARTIST" || p == "MUSIC_PAGE_TYPE_USER_CHANNEL");
+
+    let subtitle_is_artist = card
+        .pointer("/subtitle/runs")
+        .and_then(|v| v.as_array())
+        .is_some_and(|runs| {
+            runs.iter().any(|r| {
+                r.get("text")
+                    .and_then(|t| t.as_str())
+                    .map(|s| s.trim().to_lowercase())
+                    .is_some_and(|s| s == "artist" || s == "artista")
+            })
+        });
+
+    if has_artist_nav || subtitle_is_artist {
+        Some(title)
+    } else {
+        None
+    }
+}
+
 fn collect_tracks_recursive(node: &Value, out: &mut Vec<TrackItem>) {
+    collect_tracks_recursive_with_context(node, None, out);
+}
+
+fn collect_tracks_recursive_with_context(
+    node: &Value,
+    context_artist: Option<&str>,
+    out: &mut Vec<TrackItem>,
+) {
     match node {
         Value::Object(map) => {
+            if let Some(card) = map.get("musicCardShelfRenderer") {
+                let card_context = extract_card_shelf_artist(card).or(context_artist);
+                if let Some(contents) = card.get("contents") {
+                    collect_tracks_recursive_with_context(contents, card_context, out);
+                }
+                return;
+            }
             if let Some(renderer) = map.get("playlistPanelVideoRenderer") {
                 if let Some(track) = parse_playlist_panel_video_track(renderer) {
                     out.push(track);
@@ -1006,24 +1605,27 @@ fn collect_tracks_recursive(node: &Value, out: &mut Vec<TrackItem>) {
                 return;
             }
             if let Some(renderer) = map.get("musicResponsiveListItemRenderer") {
-                if let Some(track) = parse_responsive_list_item_track(renderer) {
+                if let Some(track) =
+                    parse_responsive_list_item_track_with_context(renderer, context_artist)
+                {
                     out.push(track);
                 }
                 return;
             }
             if let Some(renderer) = map.get("musicTwoRowItemRenderer") {
-                if let Some(track) = try_parse_two_row_track(renderer) {
+                if let Some(track) = try_parse_two_row_track_with_context(renderer, context_artist)
+                {
                     out.push(track);
                 }
                 return;
             }
             for val in map.values() {
-                collect_tracks_recursive(val, out);
+                collect_tracks_recursive_with_context(val, context_artist, out);
             }
         }
         Value::Array(arr) => {
             for item in arr {
-                collect_tracks_recursive(item, out);
+                collect_tracks_recursive_with_context(item, context_artist, out);
             }
         }
         _ => {}
@@ -1067,7 +1669,7 @@ fn parse_playlist_panel_video_track(renderer: &Value) -> Option<TrackItem> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "YouTube Music Radio".to_string());
 
-    let duration_text = renderer
+    let raw_duration = renderer
         .pointer("/lengthText/runs/0/text")
         .and_then(|v| v.as_str())
         .or_else(|| {
@@ -1076,10 +1678,15 @@ fn parse_playlist_panel_video_track(renderer: &Value) -> Option<TrackItem> {
                 .and_then(|v| v.as_str())
         })
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "3:30".to_string());
+        .filter(|s| !s.is_empty());
 
-    let duration_secs = parse_duration_secs(&duration_text).unwrap_or(210.0);
+    let (duration_text, duration_secs) = match raw_duration {
+        Some(text) => match parse_duration_secs(&text) {
+            Some(secs) => (text, secs),
+            None => (String::new(), 0.0),
+        },
+        None => (String::new(), 0.0),
+    };
 
     let thumbnail_url =
         extract_best_thumbnail(renderer).unwrap_or_else(|| fallback_ytimg_thumbnail(&video_id));
@@ -1095,10 +1702,32 @@ fn parse_playlist_panel_video_track(renderer: &Value) -> Option<TrackItem> {
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_responsive_list_item_track(renderer: &Value) -> Option<TrackItem> {
-    let video_id = renderer
+    parse_responsive_list_item_track_with_context(renderer, None)
+}
+
+fn parse_responsive_list_item_track_with_context(
+    renderer: &Value,
+    context_artist: Option<&str>,
+) -> Option<TrackItem> {
+    let playlist_item_video_id = renderer
         .pointer("/playlistItemData/videoId")
         .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    // Reject non-track browse rows (Artist, Album, Playlist, User Channel, Podcast) when
+    // playlistItemData.videoId is absent so menu radio videoIds cannot turn them into fake tracks.
+    if playlist_item_video_id.is_none() {
+        if let Some(page_type) = extract_browse_page_type(renderer) {
+            if is_non_track_page_type(page_type) {
+                return None;
+            }
+        }
+    }
+
+    let video_id = playlist_item_video_id
         .map(|s| s.to_string())
         .or_else(|| find_first_string_key(renderer, "videoId"))?;
 
@@ -1117,9 +1746,7 @@ fn parse_responsive_list_item_track(renderer: &Value) -> Option<TrackItem> {
         return None;
     }
 
-    let mut artist = String::new();
-    let mut album = String::new();
-    let mut duration_text = String::new();
+    let mut meta = RunMetadataAccumulator::default();
 
     // Parse metadata runs from secondary flex columns
     for col in flex_cols.iter().skip(1) {
@@ -1127,29 +1754,11 @@ fn parse_responsive_list_item_track(renderer: &Value) -> Option<TrackItem> {
             .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
             .and_then(|v| v.as_array())
         {
-            let tokens: Vec<String> = runs
-                .iter()
-                .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && s != "•" && s != "-" && s != "&" && s != ",")
-                .collect();
-
-            for token in tokens {
-                if looks_like_duration(&token) {
-                    duration_text = token;
-                } else if artist.is_empty()
-                    && !token.eq_ignore_ascii_case("Música")
-                    && !token.eq_ignore_ascii_case("Vídeo")
-                    && !token.eq_ignore_ascii_case("Song")
-                    && !token.eq_ignore_ascii_case("Video")
-                {
-                    artist = token;
-                } else if album.is_empty() && token != artist {
-                    album = token;
-                }
-            }
+            meta.ingest_runs(runs);
         }
     }
+
+    let (artist, album, mut duration_text) = meta.resolve(context_artist);
 
     // Check fixedColumns for explicit duration
     if duration_text.is_empty() {
@@ -1163,13 +1772,14 @@ fn parse_responsive_list_item_track(renderer: &Value) -> Option<TrackItem> {
         }
     }
 
-    if artist.is_empty() {
-        artist = "YouTube Music".to_string();
-    }
-    if duration_text.is_empty() {
-        duration_text = "3:30".to_string();
-    }
-    let duration_secs = parse_duration_secs(&duration_text).unwrap_or(210.0);
+    let (duration_text, duration_secs) = if !duration_text.is_empty() {
+        match parse_duration_secs(&duration_text) {
+            Some(secs) => (duration_text, secs),
+            None => (String::new(), 0.0),
+        }
+    } else {
+        (String::new(), 0.0)
+    };
 
     let thumbnail_url =
         extract_best_thumbnail(renderer).unwrap_or_else(|| fallback_ytimg_thumbnail(&video_id));
@@ -1185,10 +1795,32 @@ fn parse_responsive_list_item_track(renderer: &Value) -> Option<TrackItem> {
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn try_parse_two_row_track(renderer: &Value) -> Option<TrackItem> {
-    let video_id = renderer
+    try_parse_two_row_track_with_context(renderer, None)
+}
+
+fn try_parse_two_row_track_with_context(
+    renderer: &Value,
+    context_artist: Option<&str>,
+) -> Option<TrackItem> {
+    let watch_video_id = renderer
         .pointer("/navigationEndpoint/watchEndpoint/videoId")
         .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    if watch_video_id.is_none() {
+        let non_track_page = extract_browse_page_type(renderer)
+            .or_else(|| renderer.pointer("/title/runs/0").and_then(extract_browse_page_type));
+        if let Some(page_type) = non_track_page {
+            if is_non_track_page_type(page_type) {
+                return None;
+            }
+        }
+    }
+
+    let video_id = watch_video_id
         .map(|s| s.to_string())
         .or_else(|| find_first_string_key(renderer, "videoId"))?;
 
@@ -1205,33 +1837,16 @@ fn try_parse_two_row_track(renderer: &Value) -> Option<TrackItem> {
         return None;
     }
 
-    let mut artist = String::new();
-    let mut duration_text = String::new();
+    let mut meta = RunMetadataAccumulator::default();
 
     if let Some(runs) = renderer
         .pointer("/subtitle/runs")
         .and_then(|v| v.as_array())
     {
-        for run in runs {
-            if let Some(t) = run.get("text").and_then(|v| v.as_str()) {
-                let clean = t.trim();
-                if clean.is_empty() || clean == "•" || clean == "-" || clean == "&" || clean == ","
-                {
-                    continue;
-                }
-                if looks_like_duration(clean) {
-                    duration_text = clean.to_string();
-                } else if artist.is_empty()
-                    && !clean.eq_ignore_ascii_case("Música")
-                    && !clean.eq_ignore_ascii_case("Vídeo")
-                    && !clean.eq_ignore_ascii_case("Song")
-                    && !clean.eq_ignore_ascii_case("Video")
-                {
-                    artist = clean.to_string();
-                }
-            }
-        }
+        meta.ingest_runs(runs);
     }
+
+    let (artist, album, mut duration_text) = meta.resolve(context_artist);
 
     // Also inspect thumbnailOverlay / thumbnailOverlays for a duration badge if subtitle didn't include one
     if duration_text.is_empty() {
@@ -1245,15 +1860,13 @@ fn try_parse_two_row_track(renderer: &Value) -> Option<TrackItem> {
         }
     }
 
-    if artist.is_empty() {
-        artist = "YouTube Music".to_string();
-    }
-
     let (duration_text, duration_secs) = if !duration_text.is_empty() {
-        let secs = parse_duration_secs(&duration_text).unwrap_or(210.0);
-        (duration_text, secs)
+        match parse_duration_secs(&duration_text) {
+            Some(secs) => (duration_text, secs),
+            None => (String::new(), 0.0),
+        }
     } else {
-        ("3:30".to_string(), 210.0)
+        (String::new(), 0.0)
     };
 
     let thumbnail_url =
@@ -1263,7 +1876,7 @@ fn try_parse_two_row_track(renderer: &Value) -> Option<TrackItem> {
         video_id,
         title,
         artist,
-        album: String::new(),
+        album,
         duration_text,
         duration_secs,
         thumbnail_url,
@@ -1586,132 +2199,6 @@ fn deduplicate_tracks(tracks: &mut Vec<TrackItem>) {
 fn deduplicate_playlists(playlists: &mut Vec<PlaylistItem>) {
     let mut seen = HashSet::new();
     playlists.retain(|p| seen.insert(p.playlist_id.clone()));
-}
-
-// ============================================================================
-// Curated Real YouTube Music Fallback Catalogs (100% VOD Songs for yt-dlp)
-// ============================================================================
-
-pub fn curated_fallback_home_sections() -> Vec<HomeSection> {
-    vec![
-        HomeSection {
-            title: "Escolhas Rápidas para Jogos (Low-RAM Mix)".to_string(),
-            items: vec![
-                TrackItem {
-                    video_id: "MV_3Dpw-BRY".to_string(),
-                    title: "Nightcall".to_string(),
-                    artist: "Kavinsky".to_string(),
-                    album: "OutRun".to_string(),
-                    duration_text: "4:18".to_string(),
-                    duration_secs: 258.0,
-                    thumbnail_url: "https://i.ytimg.com/vi/MV_3Dpw-BRY/hqdefault.jpg".to_string(),
-                },
-                TrackItem {
-                    video_id: "-5KAN9_CzSA".to_string(),
-                    title: "coffee".to_string(),
-                    artist: "beabadoobee".to_string(),
-                    album: "Lofi & Chill Sessions".to_string(),
-                    duration_text: "2:06".to_string(),
-                    duration_secs: 126.0,
-                    thumbnail_url: "https://i.ytimg.com/vi/-5KAN9_CzSA/hqdefault.jpg".to_string(),
-                },
-                TrackItem {
-                    video_id: "hHW1oY26kxQ".to_string(),
-                    title: "Snowman".to_string(),
-                    artist: "WYS".to_string(),
-                    album: "1 Am. Study Session".to_string(),
-                    duration_text: "3:15".to_string(),
-                    duration_secs: 195.0,
-                    thumbnail_url: "https://i.ytimg.com/vi/hHW1oY26kxQ/hqdefault.jpg".to_string(),
-                },
-                TrackItem {
-                    video_id: "rUxyKA_-grg".to_string(),
-                    title: "Resonance".to_string(),
-                    artist: "HOME".to_string(),
-                    album: "Odyssey".to_string(),
-                    duration_text: "3:32".to_string(),
-                    duration_secs: 212.0,
-                    thumbnail_url: "https://i.ytimg.com/vi/rUxyKA_-grg/hqdefault.jpg".to_string(),
-                },
-            ],
-        },
-        HomeSection {
-            title: "Clássicos & Eletrônica (YouTube Music)".to_string(),
-            items: vec![
-                TrackItem {
-                    video_id: "fJ9rUzIMcZQ".to_string(),
-                    title: "Bohemian Rhapsody".to_string(),
-                    artist: "Queen".to_string(),
-                    album: "A Night at the Opera".to_string(),
-                    duration_text: "5:55".to_string(),
-                    duration_secs: 355.0,
-                    thumbnail_url: "https://i.ytimg.com/vi/fJ9rUzIMcZQ/hqdefault.jpg".to_string(),
-                },
-                TrackItem {
-                    video_id: "4NRXx6U8ABQ".to_string(),
-                    title: "Blinding Lights".to_string(),
-                    artist: "The Weeknd".to_string(),
-                    album: "After Hours".to_string(),
-                    duration_text: "3:20".to_string(),
-                    duration_secs: 200.0,
-                    thumbnail_url: "https://i.ytimg.com/vi/4NRXx6U8ABQ/hqdefault.jpg".to_string(),
-                },
-                TrackItem {
-                    video_id: "FGBhQbmPwH8".to_string(),
-                    title: "One More Time".to_string(),
-                    artist: "Daft Punk".to_string(),
-                    album: "Discovery".to_string(),
-                    duration_text: "5:20".to_string(),
-                    duration_secs: 320.0,
-                    thumbnail_url: "https://i.ytimg.com/vi/FGBhQbmPwH8/hqdefault.jpg".to_string(),
-                },
-                TrackItem {
-                    video_id: "dQw4w9WgXcQ".to_string(),
-                    title: "Never Gonna Give You Up".to_string(),
-                    artist: "Rick Astley".to_string(),
-                    album: "Whenever You Need Somebody".to_string(),
-                    duration_text: "3:33".to_string(),
-                    duration_secs: 213.0,
-                    thumbnail_url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".to_string(),
-                },
-            ],
-        },
-    ]
-}
-
-pub fn curated_fallback_liked_tracks() -> Vec<TrackItem> {
-    curated_fallback_home_sections()
-        .into_iter()
-        .flat_map(|s| s.items)
-        .collect()
-}
-
-pub fn curated_fallback_playlists() -> Vec<PlaylistItem> {
-    vec![
-        PlaylistItem {
-            playlist_id: "VLLM".to_string(),
-            title: "Músicas Curtidas".to_string(),
-            subtitle: "Playlist automática • Sua conta YouTube Music".to_string(),
-            track_count_text: "Playlist automática".to_string(),
-            thumbnail_url:
-                "https://www.gstatic.com/youtube/media/ytm/images/pbg/liked-music-@576.png"
-                    .to_string(),
-        },
-        PlaylistItem {
-            playlist_id: "VLPL4fGSI1pDJn6puJdseH2Rt9sMvt9E2M4i".to_string(),
-            title: "Top 100 Music Videos Global".to_string(),
-            subtitle: "YouTube Music • Atualizada semanalmente".to_string(),
-            track_count_text: "100 faixas".to_string(),
-            thumbnail_url: "https://i.ytimg.com/vi/4NRXx6U8ABQ/hqdefault.jpg".to_string(),
-        },
-        PlaylistItem {
-            playlist_id: "VLPL6NdkXsPL07KN01gH2vucrHCEyyNmVEx4".to_string(),
-            title: "Lofi Hip Hop & Synthwave Gaming".to_string(),
-            subtitle: "Zero-WebView Low-RAM Mix".to_string(),
-            track_count_text: "50 faixas".to_string(),
-            thumbnail_url: "https://i.ytimg.com/vi/MV_3Dpw-BRY/hqdefault.jpg".to_string(),
-        },
-    ]
 }
 
 #[cfg(test)]
@@ -2166,5 +2653,662 @@ mod tests {
         assert_eq!(parse_duration_secs("3:ab"), None);
         assert!(looks_like_duration("4:18"));
         assert!(!looks_like_duration("Kavinsky"));
+    }
+
+    #[test]
+    fn test_build_radio_next_payloads() {
+        let payloads = build_radio_next_payloads("abc123XYZ_-");
+        assert_eq!(payloads.len(), 3);
+
+        // Attempt 1: RDAMVM + params "wAEB"
+        assert_eq!(payloads[0]["videoId"], "abc123XYZ_-");
+        assert_eq!(payloads[0]["playlistId"], "RDAMVMabc123XYZ_-");
+        assert_eq!(payloads[0]["params"], "wAEB");
+        assert_eq!(payloads[0]["isAudioOnly"], true);
+        assert_eq!(payloads[0]["enablePersistentPlaylistPanel"], true);
+
+        // Attempt 2: RDAMVM without params
+        assert_eq!(payloads[1]["videoId"], "abc123XYZ_-");
+        assert_eq!(payloads[1]["playlistId"], "RDAMVMabc123XYZ_-");
+        assert!(payloads[1].get("params").is_none());
+        assert_eq!(payloads[1]["isAudioOnly"], true);
+        assert_eq!(payloads[1]["enablePersistentPlaylistPanel"], true);
+
+        // Attempt 3: RD fallback without params
+        assert_eq!(payloads[2]["videoId"], "abc123XYZ_-");
+        assert_eq!(payloads[2]["playlistId"], "RDabc123XYZ_-");
+        assert!(payloads[2].get("params").is_none());
+        assert_eq!(payloads[2]["isAudioOnly"], true);
+        assert_eq!(payloads[2]["enablePersistentPlaylistPanel"], true);
+    }
+
+    #[test]
+    fn test_extract_related_browse_id() {
+        let next_response = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [
+                                {
+                                    "tabRenderer": {
+                                        "title": "Up next",
+                                        "content": {}
+                                    }
+                                },
+                                {
+                                    "tabRenderer": {
+                                        "title": "Lyrics",
+                                        "endpoint": {
+                                            "browseEndpoint": {
+                                                "browseId": "MPLYt_lyrics_123"
+                                            }
+                                        }
+                                    }
+                                },
+                                {
+                                    "tabRenderer": {
+                                        "title": "Related",
+                                        "endpoint": {
+                                            "browseEndpoint": {
+                                                "browseId": "MPTRt_related_987"
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        assert_eq!(
+            extract_related_browse_id(&next_response).as_deref(),
+            Some("MPTRt_related_987")
+        );
+
+        // Direct MPTRt browseEndpoint anywhere in tree
+        let direct = json!({
+            "endpoint": {
+                "browseEndpoint": {
+                    "browseId": "MPTRt_direct_456"
+                }
+            }
+        });
+        assert_eq!(
+            extract_related_browse_id(&direct).as_deref(),
+            Some("MPTRt_direct_456")
+        );
+
+        // Absence of Related tab / MPTRt returns None
+        let no_related = json!({
+            "tabs": [{
+                "tabRenderer": {
+                    "title": "Lyrics",
+                    "endpoint": { "browseEndpoint": { "browseId": "MPLYt_only" } }
+                }
+            }]
+        });
+        assert_eq!(extract_related_browse_id(&no_related), None);
+    }
+
+    #[test]
+    fn test_track_parsers_do_not_fabricate_330_duration() {
+        // Two-row card with NO duration must return empty string and 0.0 (never "3:30" / 210.0)
+        let two_row_no_dur = json!({
+            "navigationEndpoint": { "watchEndpoint": { "videoId": "vidNoDur001" } },
+            "title": { "runs": [{ "text": "Ambient Drift" }] },
+            "subtitle": { "runs": [{ "text": "Song" }, { "text": " • " }, { "text": "Boards" }] }
+        });
+        let parsed_two_row =
+            try_parse_two_row_track(&two_row_no_dur).expect("two-row card should parse");
+        assert_eq!(parsed_two_row.duration_text, "");
+        assert_eq!(parsed_two_row.duration_secs, 0.0);
+
+        // Responsive list item with NO duration must return empty string and 0.0
+        let responsive_no_dur = json!({
+            "playlistItemData": { "videoId": "vidNoDur002" },
+            "flexColumns": [
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "Unknown Length" }] }
+                    }
+                },
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "Some Artist" }] }
+                    }
+                }
+            ]
+        });
+        let parsed_resp = parse_responsive_list_item_track(&responsive_no_dur)
+            .expect("responsive list item should parse");
+        assert_eq!(parsed_resp.duration_text, "");
+        assert_eq!(parsed_resp.duration_secs, 0.0);
+
+        // Playlist panel item: supports lengthText/runs/0/text, lengthText/simpleText, and missing duration
+        let panel_runs = json!({
+            "videoId": "vidPanel001",
+            "title": { "runs": [{ "text": "Panel Track Runs" }] },
+            "longBylineText": { "runs": [{ "text": "Panel Artist" }] },
+            "lengthText": { "runs": [{ "text": "4:12" }] }
+        });
+        let parsed_panel_runs =
+            parse_playlist_panel_video_track(&panel_runs).expect("panel runs should parse");
+        assert_eq!(parsed_panel_runs.duration_text, "4:12");
+        assert!((parsed_panel_runs.duration_secs - 252.0).abs() < 1e-6);
+
+        let panel_simple = json!({
+            "videoId": "vidPanel002",
+            "title": { "simpleText": "Panel Track Simple" },
+            "shortBylineText": { "runs": [{ "text": "Panel Artist 2" }] },
+            "lengthText": { "simpleText": "3:05" }
+        });
+        let parsed_panel_simple =
+            parse_playlist_panel_video_track(&panel_simple).expect("panel simple should parse");
+        assert_eq!(parsed_panel_simple.duration_text, "3:05");
+        assert!((parsed_panel_simple.duration_secs - 185.0).abs() < 1e-6);
+
+        let panel_no_dur = json!({
+            "videoId": "vidPanel003",
+            "title": { "runs": [{ "text": "Panel No Duration" }] },
+            "longBylineText": { "runs": [{ "text": "Panel Artist 3" }] }
+        });
+        let parsed_panel_no_dur =
+            parse_playlist_panel_video_track(&panel_no_dur).expect("panel no dur should parse");
+        assert_eq!(parsed_panel_no_dur.duration_text, "");
+        assert_eq!(parsed_panel_no_dur.duration_secs, 0.0);
+    }
+
+    #[test]
+    fn test_normalize_edit_playlist_id() {
+        assert_eq!(
+            normalize_edit_playlist_id("VLPLabc123").unwrap(),
+            "PLabc123"
+        );
+        assert_eq!(normalize_edit_playlist_id("PLabc123").unwrap(), "PLabc123");
+        assert_eq!(
+            normalize_edit_playlist_id("  VLPL_abc-123  ").unwrap(),
+            "PL_abc-123"
+        );
+
+        assert!(normalize_edit_playlist_id("").is_err());
+        assert!(normalize_edit_playlist_id("VL").is_err());
+        assert!(normalize_edit_playlist_id("VL../evil").is_err());
+        assert!(normalize_edit_playlist_id("PL with spaces").is_err());
+        assert!(normalize_edit_playlist_id(&format!("VL{}", "a".repeat(65))).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_fetch_radio_and_related_invalid_id_return_empty_not_mocks() {
+        let radio_empty = fetch_radio_up_next("", None).await.unwrap();
+        assert!(radio_empty.is_empty());
+
+        let radio_invalid = fetch_radio_up_next("../bad/id", None).await.unwrap();
+        assert!(radio_invalid.is_empty());
+
+        let related_invalid = fetch_related_tracks("../bad/id", None).await.unwrap();
+        assert!(related_invalid.is_empty());
+
+        let playlist_invalid = fetch_playlist_tracks("../bad/pl", None).await.unwrap();
+        assert!(playlist_invalid.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_playlist_write_endpoints_validation() {
+        let unauth = AuthSession::default();
+        assert!(create_ytm_playlist("My Playlist", "", &unauth)
+            .await
+            .is_err());
+        assert!(add_track_to_ytm_playlist("VLPLabc123", "dQw4w9WgXcQ", &unauth)
+            .await
+            .is_err());
+
+        let authed = AuthSession {
+            is_authenticated: true,
+            sapisid: "dummy_sapisid".to_string(),
+            cookie_header: "SAPISID=dummy_sapisid".to_string(),
+            ..AuthSession::default()
+        };
+        assert!(create_ytm_playlist("   ", "", &authed).await.is_err());
+        assert!(add_track_to_ytm_playlist("VL../bad", "dQw4w9WgXcQ", &authed)
+            .await
+            .is_err());
+        assert!(add_track_to_ytm_playlist("VLPLabc123", "bad id!", &authed)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn test_base_context_for_lang_defaults_to_en_and_switches_to_pt() {
+        let en_ctx = base_context_for_lang("en");
+        assert_eq!(en_ctx["client"]["hl"], "en");
+        assert_eq!(en_ctx["client"]["gl"], "US");
+
+        let pt_ctx = base_context_for_lang("pt");
+        assert_eq!(pt_ctx["client"]["hl"], "pt");
+        assert_eq!(pt_ctx["client"]["gl"], "BR");
+
+        let pt_br_ctx = base_context_for_lang("  PT-BR  ");
+        assert_eq!(pt_br_ctx["client"]["hl"], "pt");
+        assert_eq!(pt_br_ctx["client"]["gl"], "BR");
+
+        let unknown_ctx = base_context_for_lang("fr");
+        assert_eq!(unknown_ctx["client"]["hl"], "en");
+        assert_eq!(unknown_ctx["client"]["gl"], "US");
+
+        let empty_ctx = base_context_for_lang("");
+        assert_eq!(empty_ctx["client"]["hl"], "en");
+        assert_eq!(empty_ctx["client"]["gl"], "US");
+
+        // Verify global language toggle updates InnertubeClient::base_context() and restores default "en"
+        assert_eq!(current_innertube_language(), "en");
+        assert_eq!(InnertubeClient::base_context()["client"]["hl"], "en");
+        assert_eq!(InnertubeClient::base_context()["client"]["gl"], "US");
+
+        set_innertube_language("pt-BR");
+        assert_eq!(current_innertube_language(), "pt");
+        assert_eq!(InnertubeClient::base_context()["client"]["hl"], "pt");
+        assert_eq!(InnertubeClient::base_context()["client"]["gl"], "BR");
+
+        set_innertube_language("en");
+        assert_eq!(current_innertube_language(), "en");
+        assert_eq!(InnertubeClient::base_context()["client"]["hl"], "en");
+        assert_eq!(InnertubeClient::base_context()["client"]["gl"], "US");
+    }
+
+    #[test]
+    fn test_is_non_artist_metadata_token_filters_play_counts_and_keeps_real_artists() {
+        let non_artist_tokens = [
+            "",
+            "   ",
+            "•",
+            "-",
+            "–",
+            "—",
+            "&",
+            ",",
+            "|",
+            "/",
+            "3:20",
+            "1:02:03",
+            "125 mi de reproduções",
+            "Reproduzida 125 mi de vezes",
+            "Tocada 125 mi de vezes",
+            "Played 125M times",
+            "125M plays",
+            "125M views",
+            "450M views",
+            "125 mi de visualizações",
+            "115 mi de ouvintes mensais",
+            "115M monthly listeners",
+            "52.3M monthly audience",
+            "12 mi de inscritos",
+            "12M subscribers",
+            "25 songs",
+            "12 músicas",
+            "125M",
+            "1,2 mi",
+            "450 mil",
+            "10K+",
+            "2024",
+            "1999",
+            "Artista",
+            "Artist",
+            "Álbum",
+            "Album",
+            "Música",
+            "Song",
+            "Single",
+            "EP",
+            "Playlist",
+            "Podcast",
+            "Episódio",
+            "Episode",
+            "Live",
+            "Ao vivo",
+            "Explicit",
+            "YouTube Music",
+            "Rádio Automática",
+        ];
+
+        for token in non_artist_tokens {
+            assert!(
+                is_non_artist_metadata_token(token),
+                "Expected metadata token to be rejected: {token:?}"
+            );
+        }
+
+        let real_artists = [
+            "Coldplay",
+            "Playboi Carti",
+            "Radiohead",
+            "21 Savage",
+            "50 Cent",
+            "30 Seconds to Mars",
+            "Blink-182",
+            "100 gecs",
+            "3 Doors Down",
+            "Sum 41",
+            "Maroon 5",
+            "The Weeknd",
+            "Tyler, The Creator",
+            "2AM",
+            "Linkin Park",
+        ];
+
+        for artist in real_artists {
+            assert!(
+                !is_non_artist_metadata_token(artist),
+                "Expected real artist NOT to be filtered out: {artist:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_responsive_list_item_prefers_artist_endpoint_and_ignores_play_counts() {
+        // Row with PT type badge + PT play count before the verified Artist endpoint run
+        let row_with_verified_artist = json!({
+            "playlistItemData": { "videoId": "4NRXx6U8ABQ" },
+            "flexColumns": [
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "Blinding Lights" }] }
+                    }
+                },
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": {
+                            "runs": [
+                                { "text": "Música" },
+                                { "text": " • " },
+                                { "text": "Reproduzida 125 mi de vezes" },
+                                { "text": " • " },
+                                {
+                                    "text": "The Weeknd",
+                                    "navigationEndpoint": {
+                                        "browseEndpoint": {
+                                            "browseId": "UC0WP5P-ufpRfjbNrmOWwLBQ",
+                                            "browseEndpointContextSupportedConfigs": {
+                                                "browseEndpointContextMusicConfig": {
+                                                    "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                { "text": " • " },
+                                { "text": "3:20" }
+                            ]
+                        }
+                    }
+                }
+            ]
+        });
+
+        let parsed = parse_responsive_list_item_track(&row_with_verified_artist)
+            .expect("track with verified artist endpoint should parse");
+        assert_eq!(parsed.title, "Blinding Lights");
+        assert_eq!(parsed.artist, "The Weeknd");
+        assert_eq!(parsed.album, "");
+        assert_eq!(parsed.duration_text, "3:20");
+
+        // Row with multiple verified artists, verified album, and play count
+        let multi_artist_row = json!({
+            "playlistItemData": { "videoId": "34Na4j8AVgA" },
+            "flexColumns": [
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "Starboy" }] }
+                    }
+                },
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": {
+                            "runs": [
+                                {
+                                    "text": "The Weeknd",
+                                    "navigationEndpoint": {
+                                        "browseEndpoint": {
+                                            "browseId": "UC0WP5P-ufpRfjbNrmOWwLBQ",
+                                            "browseEndpointContextSupportedConfigs": {
+                                                "browseEndpointContextMusicConfig": {
+                                                    "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                { "text": " & " },
+                                {
+                                    "text": "Daft Punk",
+                                    "navigationEndpoint": {
+                                        "browseEndpoint": {
+                                            "browseId": "UC_kRDKYrUlrbtrSiyu5Tflg"
+                                        }
+                                    }
+                                },
+                                { "text": " • " },
+                                {
+                                    "text": "Starboy",
+                                    "navigationEndpoint": {
+                                        "browseEndpoint": {
+                                            "browseId": "MPREb_starboy123",
+                                            "browseEndpointContextSupportedConfigs": {
+                                                "browseEndpointContextMusicConfig": {
+                                                    "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                { "text": " • " },
+                                { "text": "1.2B plays" },
+                                { "text": " • " },
+                                { "text": "3:50" }
+                            ]
+                        }
+                    }
+                }
+            ]
+        });
+
+        let parsed_multi = parse_responsive_list_item_track(&multi_artist_row)
+            .expect("multi-artist row should parse");
+        assert_eq!(parsed_multi.artist, "The Weeknd, Daft Punk");
+        assert_eq!(parsed_multi.album, "Starboy");
+        assert_eq!(parsed_multi.duration_text, "3:50");
+
+        // Row with ONLY a play count + duration must NOT set artist or album to the play count
+        let play_count_only_row = json!({
+            "playlistItemData": { "videoId": "vidPlayOnly1" },
+            "flexColumns": [
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "Save Your Tears" }] }
+                    }
+                },
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": {
+                            "runs": [
+                                { "text": "125 mi de reproduções" },
+                                { "text": " • " },
+                                { "text": "3:20" }
+                            ]
+                        }
+                    }
+                }
+            ]
+        });
+
+        let parsed_only = parse_responsive_list_item_track(&play_count_only_row)
+            .expect("row with play count only should still parse as a track");
+        assert_eq!(parsed_only.artist, "YouTube Music");
+        assert_eq!(parsed_only.album, "");
+        assert_eq!(parsed_only.duration_text, "3:20");
+    }
+
+    #[test]
+    fn test_artist_row_with_menu_video_id_is_not_parsed_as_track() {
+        let artist_row = json!({
+            "navigationEndpoint": {
+                "browseEndpoint": {
+                    "browseId": "UC0WP5P-ufpRfjbNrmOWwLBQ",
+                    "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": {
+                            "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                        }
+                    }
+                }
+            },
+            "flexColumns": [
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "The Weeknd" }] }
+                    }
+                },
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": {
+                            "runs": [
+                                { "text": "Artista" },
+                                { "text": " • " },
+                                { "text": "115 mi de ouvintes mensais" }
+                            ]
+                        }
+                    }
+                }
+            ],
+            "menu": {
+                "menuRenderer": {
+                    "items": [
+                        {
+                            "menuNavigationItemRenderer": {
+                                "text": { "runs": [{ "text": "Start radio" }] },
+                                "navigationEndpoint": {
+                                    "watchPlaylistEndpoint": {
+                                        "playlistId": "RDEM_weeknd",
+                                        "videoId": "menuLeakVid1"
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+
+        assert!(
+            parse_responsive_list_item_track(&artist_row).is_none(),
+            "Artist row with only a menu videoId must not be parsed as a track"
+        );
+
+        // Non-track two-row card (Album/Artist) with menu videoId and no watchEndpoint must also return None
+        let album_two_row = json!({
+            "navigationEndpoint": {
+                "browseEndpoint": {
+                    "browseId": "MPREb_afterhours",
+                    "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": {
+                            "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                        }
+                    }
+                }
+            },
+            "title": { "runs": [{ "text": "After Hours" }] },
+            "subtitle": { "runs": [{ "text": "Album" }, { "text": " • " }, { "text": "The Weeknd" }] },
+            "menu": {
+                "menuRenderer": {
+                    "items": [{ "watchEndpoint": { "videoId": "menuLeakVid2" } }]
+                }
+            }
+        });
+        assert!(
+            try_parse_two_row_track(&album_two_row).is_none(),
+            "Album two-row card with only a menu videoId must not be parsed as a track"
+        );
+    }
+
+    #[test]
+    fn test_music_card_shelf_artist_context_propagates_to_top_songs_without_artist_column() {
+        let search_response = json!({
+            "contents": {
+                "sectionListRenderer": {
+                    "contents": [
+                        {
+                            "musicCardShelfRenderer": {
+                                "title": {
+                                    "runs": [
+                                        {
+                                            "text": "Linkin Park",
+                                            "navigationEndpoint": {
+                                                "browseEndpoint": {
+                                                    "browseId": "UCZU9T1ceaOgwfLRq7OKFU4Q",
+                                                    "browseEndpointContextSupportedConfigs": {
+                                                        "browseEndpointContextMusicConfig": {
+                                                            "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                },
+                                "subtitle": {
+                                    "runs": [
+                                        { "text": "Artista" },
+                                        { "text": " • " },
+                                        { "text": "52 mi de ouvintes mensais" }
+                                    ]
+                                },
+                                "buttons": [
+                                    {
+                                        "buttonRenderer": {
+                                            "command": {
+                                                "watchEndpoint": { "videoId": "shuffleBtnVid" }
+                                            }
+                                        }
+                                    }
+                                ],
+                                "contents": [
+                                    {
+                                        "musicResponsiveListItemRenderer": {
+                                            "playlistItemData": { "videoId": "kXYiU_JCYtU" },
+                                            "flexColumns": [
+                                                {
+                                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                                        "text": { "runs": [{ "text": "Numb" }] }
+                                                    }
+                                                },
+                                                {
+                                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                                        "text": {
+                                                            "runs": [
+                                                                { "text": "Reproduzida 125 mi de vezes" }
+                                                            ]
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let mut tracks = Vec::new();
+        collect_tracks_recursive(&search_response, &mut tracks);
+
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].video_id, "kXYiU_JCYtU");
+        assert_eq!(tracks[0].title, "Numb");
+        assert_eq!(tracks[0].artist, "Linkin Park");
+        assert_eq!(tracks[0].album, "");
     }
 }

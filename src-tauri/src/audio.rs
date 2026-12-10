@@ -2,10 +2,11 @@ use crate::auth::{generate_sapisidhash, AuthSession, FIREFOX_LINUX_UA, YTM_ORIGI
 use rodio::{Decoder, OutputStream, Sink, Source};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
@@ -27,6 +28,7 @@ pub const YT_DLP_MACOS_URL: &str =
 pub const YT_DLP_SHA256SUMS_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 
+pub const MIN_STANDALONE_YT_DLP_BYTES: u64 = 1_000_000;
 const MAX_YT_DLP_BINARY_BYTES: usize = 100 * 1024 * 1024;
 const MAX_SHA256SUMS_BYTES: usize = 256 * 1024;
 const MAX_YT_DLP_STDERR_BYTES: u64 = 8_192;
@@ -96,7 +98,235 @@ fn is_trusted_yt_dlp_download_url(url: &reqwest::Url) -> bool {
 }
 
 static COOKIE_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static YT_DLP_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static YT_DLP_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static BUNDLED_RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Records the Tauri resource directory so runtime `yt-dlp` resolution can locate
+/// a bundled binary before falling back to app data, system `PATH`, or GitHub download.
+pub fn set_bundled_resource_dir(dir: PathBuf) {
+    let _ = BUNDLED_RESOURCE_DIR.set(dir);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YtDlpSource {
+    Bundled(PathBuf),
+    AppData(PathBuf),
+    SystemPath(PathBuf),
+}
+
+impl YtDlpSource {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Bundled(p) | Self::AppData(p) | Self::SystemPath(p) => p.as_path(),
+        }
+    }
+
+    pub fn into_path(self) -> PathBuf {
+        match self {
+            Self::Bundled(p) | Self::AppData(p) | Self::SystemPath(p) => p,
+        }
+    }
+}
+
+fn build_bundled_yt_dlp_candidates(
+    resource_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    bin_name: &str,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(5);
+    let mut push_unique = |path: PathBuf| {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+
+    if let Some(res_dir) = resource_dir {
+        push_unique(res_dir.join("bin").join(bin_name));
+        push_unique(res_dir.join(bin_name));
+        push_unique(res_dir.join("resources").join("bin").join(bin_name));
+    }
+
+    if let Some(dir) = exe_dir {
+        push_unique(dir.join("bin").join(bin_name));
+        push_unique(dir.join("resources").join("bin").join(bin_name));
+    }
+
+    candidates
+}
+
+/// Returns ordered, deduplicated candidate paths where a bundled standalone `yt-dlp` binary
+/// may live (inside the Tauri resource directory or adjacent to the executable).
+pub fn get_bundled_yt_dlp_candidates() -> Vec<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    build_bundled_yt_dlp_candidates(
+        BUNDLED_RESOURCE_DIR.get().map(PathBuf::as_path),
+        exe_dir.as_deref(),
+        get_yt_dlp_binary_name(),
+    )
+}
+
+/// Checks whether `path` resolves (following symlinks) to a regular file of at least `min_bytes`.
+fn is_valid_standalone_yt_dlp(path: &Path, min_bytes: u64) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.len() >= min_bytes)
+        .unwrap_or(false)
+}
+
+/// Checks whether `path` resolves (following symlinks) to a regular executable file.
+/// Does NOT enforce a minimum byte size so small `apt`/`pip`/`brew` Python wrapper scripts work.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Searches `path_env` (splitting with `std::env::split_paths`) for an executable `binary_name`.
+/// Accepts small wrapper scripts (such as `apt`/`pip`/`brew` installations) without enforcing
+/// the 1 MB standalone size threshold.
+pub fn find_yt_dlp_in_path(path_env: Option<&OsStr>, binary_name: &str) -> Option<PathBuf> {
+    let path_os = path_env?;
+    for dir in std::env::split_paths(path_os) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(binary_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn copy_bundled_binary_to_app_data(bundled_path: &Path, app_data_bin: &Path) -> Option<PathBuf> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if let Some(parent) = app_data_bin.parent() {
+        fs::create_dir_all(parent).ok()?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = YT_DLP_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = PathBuf::from(format!(
+        "{}.{}.{}.{}.part",
+        app_data_bin.display(),
+        std::process::id(),
+        nanos,
+        seq
+    ));
+
+    let copy_res: io::Result<()> = (|| {
+        let mut src = fs::File::open(bundled_path)?;
+        let mut dst = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o755)
+            .open(&tmp_path)?;
+        io::copy(&mut src, &mut dst)?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&tmp_path, app_data_bin)?;
+        Ok(())
+    })();
+
+    if copy_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return None;
+    }
+
+    Some(app_data_bin.to_path_buf())
+}
+
+#[cfg(unix)]
+fn prepare_bundled_binary_with_chmod<F>(
+    bundled_path: &Path,
+    app_data_bin: &Path,
+    try_chmod: F,
+) -> Option<PathBuf>
+where
+    F: FnOnce(&Path) -> io::Result<()>,
+{
+    if is_executable_file(bundled_path) {
+        return Some(bundled_path.to_path_buf());
+    }
+
+    if try_chmod(bundled_path).is_ok() && is_executable_file(bundled_path) {
+        return Some(bundled_path.to_path_buf());
+    }
+
+    copy_bundled_binary_to_app_data(bundled_path, app_data_bin)
+}
+
+fn prepare_bundled_binary(bundled_path: &Path, app_data_bin: &Path) -> Option<PathBuf> {
+    #[cfg(not(unix))]
+    {
+        let _ = app_data_bin;
+        Some(bundled_path.to_path_buf())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        prepare_bundled_binary_with_chmod(bundled_path, app_data_bin, |path| {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        })
+    }
+}
+
+/// Resolves an already-available `yt-dlp` binary in strict priority order:
+/// 1. Bundled standalone binary (`bundled_candidates`, >= 1 MB)
+/// 2. App data standalone binary (`app_data_bin`, >= 1 MB)
+/// 3. System `PATH` executable (`find_yt_dlp_in_path`, any size including small wrapper scripts)
+pub fn resolve_existing_yt_dlp_from(
+    bundled_candidates: &[PathBuf],
+    app_data_bin: &Path,
+    path_env: Option<&OsStr>,
+) -> Option<YtDlpSource> {
+    for candidate in bundled_candidates {
+        if is_valid_standalone_yt_dlp(candidate, MIN_STANDALONE_YT_DLP_BYTES) {
+            if let Some(ready_path) = prepare_bundled_binary(candidate, app_data_bin) {
+                return Some(YtDlpSource::Bundled(ready_path));
+            }
+        }
+    }
+
+    if is_valid_standalone_yt_dlp(app_data_bin, MIN_STANDALONE_YT_DLP_BYTES) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Some(parent) = app_data_bin.parent() {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+            let _ = fs::set_permissions(app_data_bin, fs::Permissions::from_mode(0o755));
+        }
+        return Some(YtDlpSource::AppData(app_data_bin.to_path_buf()));
+    }
+
+    if let Some(path_bin) = find_yt_dlp_in_path(path_env, get_yt_dlp_binary_name()) {
+        return Some(YtDlpSource::SystemPath(path_bin));
+    }
+
+    None
+}
 
 /// Parses the ISO-BMFF / MP4 `sidx` (Segment Index) box located in the initial header (~2 KB)
 /// of YouTube DASH M4A (`itag 140`) streams to determine the exact total byte length and
@@ -1009,29 +1239,23 @@ async fn read_response_bytes_bounded(
     Ok(out)
 }
 
-/// Ensures the standalone `yt-dlp` binary exists at `<app_data_dir>/bin/yt-dlp` (`yt-dlp.exe` on Windows).
-/// If not present on disk, downloads the official GitHub release binary + `SHA2-256SUMS`,
-/// verifies the SHA-256 digest before persisting, and sets executable permissions (`0755` on Unix).
+/// Ensures a usable `yt-dlp` binary is available, resolving in strict priority order:
+/// 1. Bundled binary inside the Tauri resource dir or adjacent to the executable
+/// 2. Standalone binary in `<app_data_dir>/bin/yt-dlp` (`yt-dlp.exe` on Windows)
+/// 3. System `PATH` installation (`yt-dlp` / `yt-dlp.exe`)
+/// 4. Auto-download of the official GitHub release binary + `SHA2-256SUMS` verification
 /// Protected by an async mutex so concurrent calls never race.
 pub async fn ensure_yt_dlp_binary() -> Result<PathBuf, String> {
     let init_mutex = YT_DLP_INIT_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
     let _guard = init_mutex.lock().await;
 
     let bin_path = get_yt_dlp_bin_path();
-    if bin_path.exists() {
-        if let Ok(meta) = fs::metadata(&bin_path) {
-            if meta.len() > 1_000_000 {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Some(parent) = bin_path.parent() {
-                        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-                    }
-                    let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755));
-                }
-                return Ok(bin_path);
-            }
-        }
+    let bundled_candidates = get_bundled_yt_dlp_candidates();
+    let path_env = std::env::var_os("PATH");
+    if let Some(source) =
+        resolve_existing_yt_dlp_from(&bundled_candidates, &bin_path, path_env.as_deref())
+    {
+        return Ok(source.into_path());
     }
 
     if let Some(parent) = bin_path.parent() {
@@ -1084,11 +1308,15 @@ pub async fn ensure_yt_dlp_binary() -> Result<PathBuf, String> {
         .header("User-Agent", FIREFOX_LINUX_UA)
         .send()
         .await
-        .map_err(|e| format!("Falha ao baixar SHA2-256SUMS oficial do yt-dlp: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "Falha ao baixar SHA2-256SUMS oficial do yt-dlp: {e}. Se estiver em uma rede restrita, use o pacote '-with-ytdlp' ou instale o yt-dlp no PATH do sistema."
+            )
+        })?;
 
     if !sums_resp.status().is_success() {
         return Err(format!(
-            "Download de SHA2-256SUMS do yt-dlp retornou HTTP {} (verificação obrigatória)",
+            "Download de SHA2-256SUMS do yt-dlp retornou HTTP {} (verificação obrigatória). Se estiver em uma rede restrita, use o pacote '-with-ytdlp' ou instale o yt-dlp no PATH do sistema.",
             sums_resp.status()
         ));
     }
@@ -1107,11 +1335,15 @@ pub async fn ensure_yt_dlp_binary() -> Result<PathBuf, String> {
         .header("User-Agent", FIREFOX_LINUX_UA)
         .send()
         .await
-        .map_err(|e| format!("Falha ao baixar yt-dlp oficial do GitHub: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "Falha ao baixar yt-dlp oficial do GitHub: {e}. Se estiver em uma rede restrita, use o pacote '-with-ytdlp' ou instale o yt-dlp no PATH do sistema."
+            )
+        })?;
 
     if !resp.status().is_success() {
         return Err(format!(
-            "Download do yt-dlp retornou HTTP {}",
+            "Download do yt-dlp retornou HTTP {}. Se estiver em uma rede restrita, use o pacote '-with-ytdlp' ou instale o yt-dlp no PATH do sistema.",
             resp.status()
         ));
     }
@@ -1119,7 +1351,7 @@ pub async fn ensure_yt_dlp_binary() -> Result<PathBuf, String> {
     let bytes =
         read_response_bytes_bounded(resp, MAX_YT_DLP_BINARY_BYTES, "binário yt-dlp").await?;
 
-    if bytes.len() < 1_000_000 {
+    if (bytes.len() as u64) < MIN_STANDALONE_YT_DLP_BYTES {
         return Err("Binário yt-dlp corrompido ou incompleto baixado do GitHub".to_string());
     }
 
@@ -2472,5 +2704,306 @@ mod tests {
         assert!(!cleaned.contains("/tmp/secret/cookies.123.tmp.txt"));
         assert!(cleaned.contains("[cookies]"));
         assert!(cleaned.chars().count() <= 300);
+    }
+
+    struct TempTestDir {
+        path: PathBuf,
+        #[cfg(unix)]
+        restore_writable_dirs: Vec<PathBuf>,
+    }
+
+    impl TempTestDir {
+        fn new(name: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = YT_DLP_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "ytm_rust_audio_unit_{}_{}_{}_{}",
+                name,
+                std::process::id(),
+                nanos,
+                seq
+            ));
+            fs::create_dir_all(&path).expect("should create temp test dir");
+            Self {
+                path,
+                #[cfg(unix)]
+                restore_writable_dirs: Vec::new(),
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        #[cfg(unix)]
+        fn mark_restore_writable(&mut self, dir: PathBuf) {
+            self.restore_writable_dirs.push(dir);
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for dir in &self.restore_writable_dirs {
+                    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+                }
+            }
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_sized_file(path: &Path, size_bytes: u64, executable: bool) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("should create parent dir");
+        }
+        let file = fs::File::create(path).expect("should create file");
+        file.set_len(size_bytes).expect("should size file");
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                .expect("should set unix permissions");
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+    }
+
+    #[test]
+    fn test_build_bundled_yt_dlp_candidates_ordering_and_deduplication() {
+        let res_dir = PathBuf::from("/opt/ytm/res");
+        let exe_dir = PathBuf::from("/opt/ytm/exe");
+        let bin_name = get_yt_dlp_binary_name();
+
+        let distinct =
+            build_bundled_yt_dlp_candidates(Some(&res_dir), Some(&exe_dir), bin_name);
+        assert_eq!(
+            distinct,
+            vec![
+                res_dir.join("bin").join(bin_name),
+                res_dir.join(bin_name),
+                res_dir.join("resources").join("bin").join(bin_name),
+                exe_dir.join("bin").join(bin_name),
+                exe_dir.join("resources").join("bin").join(bin_name),
+            ]
+        );
+
+        // When resource_dir == exe_dir (common on Windows), duplicate candidates are eliminated
+        // while preserving exact priority order.
+        let same_dir =
+            build_bundled_yt_dlp_candidates(Some(&exe_dir), Some(&exe_dir), bin_name);
+        assert_eq!(
+            same_dir,
+            vec![
+                exe_dir.join("bin").join(bin_name),
+                exe_dir.join(bin_name),
+                exe_dir.join("resources").join("bin").join(bin_name),
+            ]
+        );
+
+        // Without resource_dir, only exe-adjacent candidates are returned.
+        let exe_only = build_bundled_yt_dlp_candidates(None, Some(&exe_dir), bin_name);
+        assert_eq!(
+            exe_only,
+            vec![
+                exe_dir.join("bin").join(bin_name),
+                exe_dir.join("resources").join("bin").join(bin_name),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_resolve_existing_yt_dlp_strict_priority_order() {
+        let tmp = TempTestDir::new("strict_priority");
+        let bin_name = get_yt_dlp_binary_name();
+
+        let bundled_bin = tmp.path().join("bundled").join("bin").join(bin_name);
+        let app_data_bin = tmp.path().join("appdata").join("bin").join(bin_name);
+        let path_dir = tmp.path().join("sysbin");
+        let path_bin = path_dir.join(bin_name);
+
+        write_sized_file(&bundled_bin, MIN_STANDALONE_YT_DLP_BYTES, true);
+        write_sized_file(&app_data_bin, MIN_STANDALONE_YT_DLP_BYTES + 4096, true);
+        // Tiny 64-byte wrapper script simulating apt/pip/brew yt-dlp in PATH
+        write_sized_file(&path_bin, 64, true);
+
+        let path_env = std::env::join_paths([&path_dir]).expect("join PATH");
+        let candidates = vec![bundled_bin.clone()];
+
+        // 1. All 3 present -> Bundled wins
+        let resolved_all =
+            resolve_existing_yt_dlp_from(&candidates, &app_data_bin, Some(path_env.as_os_str()));
+        assert_eq!(resolved_all, Some(YtDlpSource::Bundled(bundled_bin.clone())));
+
+        // 2. Bundled missing -> AppData wins over SystemPath
+        fs::remove_file(&bundled_bin).unwrap();
+        let resolved_appdata =
+            resolve_existing_yt_dlp_from(&candidates, &app_data_bin, Some(path_env.as_os_str()));
+        assert_eq!(
+            resolved_appdata,
+            Some(YtDlpSource::AppData(app_data_bin.clone()))
+        );
+
+        // 3. Bundled & AppData missing -> tiny 64-byte SystemPath script wins
+        fs::remove_file(&app_data_bin).unwrap();
+        let resolved_sys =
+            resolve_existing_yt_dlp_from(&candidates, &app_data_bin, Some(path_env.as_os_str()));
+        assert_eq!(resolved_sys, Some(YtDlpSource::SystemPath(path_bin.clone())));
+
+        // 4. None present -> None (triggers GitHub download in ensure_yt_dlp_binary)
+        fs::remove_file(&path_bin).unwrap();
+        let resolved_none =
+            resolve_existing_yt_dlp_from(&candidates, &app_data_bin, Some(path_env.as_os_str()));
+        assert_eq!(resolved_none, None);
+    }
+
+    #[test]
+    fn test_resolve_existing_yt_dlp_skips_corrupt_truncated_binaries() {
+        let tmp = TempTestDir::new("truncated_skip");
+        let bin_name = get_yt_dlp_binary_name();
+
+        let bundled_bin = tmp.path().join("bundled").join(bin_name);
+        let app_data_bin = tmp.path().join("appdata").join("bin").join(bin_name);
+        let path_dir = tmp.path().join("sysbin");
+        let path_bin = path_dir.join(bin_name);
+
+        // Bundled is truncated (< 1 MB), AppData is valid (>= 1 MB)
+        write_sized_file(&bundled_bin, MIN_STANDALONE_YT_DLP_BYTES - 1, true);
+        write_sized_file(&app_data_bin, MIN_STANDALONE_YT_DLP_BYTES, true);
+        write_sized_file(&path_bin, 64, true);
+
+        let path_env = std::env::join_paths([&path_dir]).expect("join PATH");
+        let candidates = vec![bundled_bin.clone()];
+
+        assert_eq!(
+            resolve_existing_yt_dlp_from(&candidates, &app_data_bin, Some(path_env.as_os_str())),
+            Some(YtDlpSource::AppData(app_data_bin.clone()))
+        );
+
+        // AppData is also truncated (< 1 MB) -> falls through to SystemPath tiny script
+        write_sized_file(&app_data_bin, 512, true);
+        assert_eq!(
+            resolve_existing_yt_dlp_from(&candidates, &app_data_bin, Some(path_env.as_os_str())),
+            Some(YtDlpSource::SystemPath(path_bin))
+        );
+    }
+
+    #[test]
+    fn test_find_yt_dlp_in_path_skips_directories_and_non_executables() {
+        let tmp = TempTestDir::new("path_skip_invalid");
+        let bin_name = get_yt_dlp_binary_name();
+
+        let dir_with_subdir = tmp.path().join("p1");
+        fs::create_dir_all(dir_with_subdir.join(bin_name)).unwrap();
+
+        let dir_with_non_exec = tmp.path().join("p2");
+        let non_exec_file = dir_with_non_exec.join(bin_name);
+        write_sized_file(&non_exec_file, 128, false);
+
+        let dir_with_valid = tmp.path().join("p3");
+        let valid_script = dir_with_valid.join(bin_name);
+        write_sized_file(&valid_script, 64, true);
+
+        #[cfg(unix)]
+        let path_entries = vec![&dir_with_subdir, &dir_with_non_exec, &dir_with_valid];
+        #[cfg(not(unix))]
+        let path_entries = vec![&dir_with_subdir, &dir_with_valid];
+
+        let path_env = std::env::join_paths(path_entries).expect("join PATH");
+        let found = find_yt_dlp_in_path(Some(path_env.as_os_str()), bin_name);
+        assert_eq!(found, Some(valid_script));
+
+        assert_eq!(find_yt_dlp_in_path(None, bin_name), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_non_executable_bundled_binary_chmod_and_readonly_copy_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut tmp = TempTestDir::new("unix_bundled_perms");
+        let bin_name = get_yt_dlp_binary_name();
+
+        // Case 1: Non-executable (0644) bundled binary in writable dir -> becomes executable
+        let bundled_writable = tmp.path().join("res_writable").join("bin").join(bin_name);
+        let app_data_bin_1 = tmp.path().join("appdata1").join("bin").join(bin_name);
+        write_sized_file(&bundled_writable, MIN_STANDALONE_YT_DLP_BYTES, false);
+        assert!(!is_executable_file(&bundled_writable));
+
+        let resolved = resolve_existing_yt_dlp_from(
+            &[bundled_writable.clone()],
+            &app_data_bin_1,
+            None,
+        )
+        .expect("non-executable bundled binary must resolve");
+        match &resolved {
+            YtDlpSource::Bundled(p) => {
+                assert!(
+                    is_executable_file(p),
+                    "resolved bundled binary must have executable permission bit set"
+                );
+            }
+            other => panic!("expected YtDlpSource::Bundled, got {other:?}"),
+        }
+
+        // Case 2: Read-only parent directory (0555) around non-executable bundled binary
+        let ro_parent = tmp.path().join("res_ro").join("bin");
+        let bundled_ro = ro_parent.join(bin_name);
+        let app_data_bin_2 = tmp.path().join("appdata2").join("bin").join(bin_name);
+        write_sized_file(&bundled_ro, MIN_STANDALONE_YT_DLP_BYTES, false);
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();
+        tmp.mark_restore_writable(ro_parent.clone());
+
+        let resolved_ro =
+            resolve_existing_yt_dlp_from(&[bundled_ro.clone()], &app_data_bin_2, None)
+                .expect("non-executable bundled binary in read-only parent must resolve");
+        match resolved_ro {
+            YtDlpSource::Bundled(p) => {
+                assert!(
+                    is_executable_file(&p),
+                    "resolved bundled binary from read-only parent must be executable"
+                );
+            }
+            other => panic!("expected YtDlpSource::Bundled, got {other:?}"),
+        }
+
+        // Case 3: Deterministic verification of the atomic copy fallback when chmod fails
+        // (e.g. root-owned `/usr/lib/...` or read-only AppImage squashfs mount returning EROFS/EPERM)
+        let bundled_ro_fs = tmp.path().join("ro_fs").join(bin_name);
+        let app_data_bin_3 = tmp.path().join("appdata3").join("bin").join(bin_name);
+        write_sized_file(&bundled_ro_fs, MIN_STANDALONE_YT_DLP_BYTES + 123, false);
+
+        let copied = prepare_bundled_binary_with_chmod(&bundled_ro_fs, &app_data_bin_3, |_| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "simulated read-only filesystem",
+            ))
+        })
+        .expect("fallback copy to app_data_bin must succeed when chmod fails");
+
+        assert_eq!(copied, app_data_bin_3);
+        assert!(is_executable_file(&app_data_bin_3));
+        let meta = fs::metadata(&app_data_bin_3).unwrap();
+        assert_eq!(meta.len(), MIN_STANDALONE_YT_DLP_BYTES + 123);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        let parent_mode = fs::metadata(app_data_bin_3.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(parent_mode, 0o700);
+        // Ensure no temporary `.part` files remain
+        let leftover_parts = fs::read_dir(app_data_bin_3.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .count();
+        assert_eq!(leftover_parts, 0, "no leftover .part files should remain");
     }
 }

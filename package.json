@@ -8,7 +8,10 @@
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "test": "node --test scripts/release-scripts.test.mjs scripts/stats-frontend.test.mjs scripts/ui-search-regression.test.mjs",
+    "download:yt-dlp": "node scripts/download-yt-dlp.mjs",
+    "tauri": "tauri",
+    "tauri:build:bundled": "tauri build --config src-tauri/tauri.bundled.conf.json"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",
