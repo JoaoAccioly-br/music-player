@@ -5067,7 +5067,7 @@ dependencies = [
 
 [[package]]
 name = "youtube-music-rust"
-version = "0.1.2"
+version = "2.0.0"
 dependencies = [
  "reqwest 0.12.28",
  "rodio",
